@@ -74,8 +74,8 @@ fn model_loads_defaults_tracks_dirty_and_resets_or_discards() {
         "load_or_create must write initial config.toml"
     );
     assert!(!model.is_dirty());
-    assert_eq!(model.draft_config.gesture_mode, GestureMode::EdgeBump);
-    assert_eq!(model.draft_config.edge_bump_dwell_ms, 80);
+    assert_eq!(model.draft_config.gesture_mode, GestureMode::CornerSlide);
+    assert_eq!(model.draft_config.edge_bump_dwell_ms, 100);
 
     model.draft_config.gesture_mode = GestureMode::EdgeHover;
     model.draft_config.dim_background = 35;
@@ -321,22 +321,22 @@ fn ui_model_validates_dim_fade_area_aware_scroll_and_floating_pinned_defaults() 
     let path = temp_config_path("new_settings");
     let mut model = EdgeStashUiModel::load_or_create(path.clone()).unwrap();
 
-    assert_eq!(model.draft_config.dim_fade_duration_ms, 160);
+    assert_eq!(model.draft_config.dim_fade_duration_ms, 0);
     assert!(model.draft_config.area_aware_edge_scroll);
     assert_eq!(
         model.draft_config.area_aware_edge_scroll_mode,
-        edgestash_ipc::config::AreaAwareScrollMode::OpenSessionStrict
+        edgestash_ipc::config::AreaAwareScrollMode::AlwaysOnTriggerLine
     );
     assert!(model.draft_config.lock_stashed_position);
-    assert!(!model.draft_config.auto_hide_pill);
+    assert!(model.draft_config.auto_hide_pill);
 
     model.draft_config.dim_fade_duration_ms = 5000;
     model.draft_config.area_aware_edge_scroll = false;
     model.draft_config.area_aware_edge_scroll_mode =
-        edgestash_ipc::config::AreaAwareScrollMode::AlwaysOnTriggerLine;
+        edgestash_ipc::config::AreaAwareScrollMode::OpenSessionStrict;
     model.draft_config.dock_mode = DockMode::FloatingPinned;
     model.draft_config.lock_stashed_position = false;
-    model.draft_config.auto_hide_pill = true;
+    model.draft_config.auto_hide_pill = false;
     model.draft_config.churn_zones.set(
         ChurnZoneId::BottomRightUp,
         ChurnZoneAction::SpecificApp {
@@ -351,7 +351,11 @@ fn ui_model_validates_dim_fade_area_aware_scroll_and_floating_pinned_defaults() 
     assert_eq!(model.saved_config.dim_fade_duration_ms, 2000);
     assert_eq!(model.saved_config.dock_mode, DockMode::FloatingPinned);
     assert!(!model.saved_config.lock_stashed_position);
-    assert!(model.saved_config.auto_hide_pill);
+    assert!(!model.saved_config.auto_hide_pill);
+    assert_eq!(
+        model.saved_config.area_aware_edge_scroll_mode,
+        edgestash_ipc::config::AreaAwareScrollMode::OpenSessionStrict
+    );
     assert_eq!(
         model
             .saved_config

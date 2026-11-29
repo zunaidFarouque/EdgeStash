@@ -50,25 +50,27 @@ use windows::Win32::UI::Shell::{
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CHILDID_SELF, CallNextHookEx, ChangeWindowMessageFilterEx, CreatePopupMenu,
     CreateWindowExW, DefWindowProcW, DeregisterShellHookWindow, DestroyMenu, DestroyWindow,
-    DispatchMessageW, EVENT_OBJECT_DESTROY, EVENT_OBJECT_LOCATIONCHANGE, EVENT_SYSTEM_FOREGROUND,
-    EVENT_SYSTEM_MINIMIZEEND, EVENT_SYSTEM_MINIMIZESTART, EVENT_SYSTEM_MOVESIZEEND,
-    EVENT_SYSTEM_MOVESIZESTART, FindWindowW, GWL_EXSTYLE, GWLP_USERDATA, GetCursorPos,
-    GetForegroundWindow, GetMessageW, GetWindowLongPtrW, GetWindowRect, HHOOK, HWND_NOTOPMOST,
-    HWND_TOPMOST, IDC_ARROW, IDI_APPLICATION, IsZoomed, KillTimer, LoadCursorW, LoadIconW,
-    MF_CHECKED, MF_SEPARATOR, MF_STRING, MSG, MSGFLT_ALLOW, MSLLHOOKSTRUCT, OBJID_WINDOW,
-    PM_NOREMOVE, PeekMessageW, PostMessageW, PostQuitMessage, RegisterClassW,
-    RegisterShellHookWindow, RegisterWindowMessageW, SW_HIDE, SW_RESTORE, SW_SHOWNOACTIVATE,
-    SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SetForegroundWindow,
-    SetTimer, SetWindowLongPtrW, SetWindowPos, SetWindowsHookExW, ShowWindow, TPM_BOTTOMALIGN,
-    TPM_LEFTALIGN, TPM_RETURNCMD, TrackPopupMenu, TranslateMessage, UnhookWindowsHookEx,
-    WH_MOUSE_LL, WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS, WM_APP, WM_DESTROY,
-    WM_DISPLAYCHANGE, WM_ENDSESSION, WM_HOTKEY, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP,
-    WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCCREATE, WM_NCLBUTTONDOWN, WM_QUERYENDSESSION, WM_RBUTTONUP,
-    WM_TIMER, WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP,
-    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
+    DispatchMessageW, EVENT_OBJECT_DESTROY, EVENT_OBJECT_LOCATIONCHANGE, EVENT_OBJECT_NAMECHANGE,
+    EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_MINIMIZEEND, EVENT_SYSTEM_MINIMIZESTART,
+    EVENT_SYSTEM_MOVESIZEEND, EVENT_SYSTEM_MOVESIZESTART, FindWindowW, GA_ROOT, GA_ROOTOWNER,
+    GWL_EXSTYLE, GWLP_USERDATA, GetAncestor, GetCursorPos, GetForegroundWindow, GetMessageW,
+    GetWindowInfo, GetWindowLongPtrW, GetWindowRect, HHOOK, HWND_NOTOPMOST, HWND_TOPMOST,
+    IDC_ARROW, IDI_APPLICATION, IsZoomed, KillTimer, LoadCursorW, LoadIconW, MF_CHECKED,
+    MF_SEPARATOR, MF_STRING, MSG, MSGFLT_ALLOW, MSLLHOOKSTRUCT, OBJID_WINDOW, PM_NOREMOVE,
+    PeekMessageW, PostMessageW, PostQuitMessage, RegisterClassW, RegisterShellHookWindow,
+    RegisterWindowMessageW, SW_HIDE, SW_RESTORE, SW_SHOWNOACTIVATE, SWP_FRAMECHANGED,
+    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SetForegroundWindow, SetTimer,
+    SetWindowLongPtrW, SetWindowPos, SetWindowsHookExW, ShowWindow, TPM_BOTTOMALIGN, TPM_LEFTALIGN,
+    TPM_RETURNCMD, TrackPopupMenu, TranslateMessage, UnhookWindowsHookEx, WH_MOUSE_LL, WINDOWINFO,
+    WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS, WM_APP, WM_DESTROY, WM_DISPLAYCHANGE,
+    WM_ENDSESSION, WM_HOTKEY, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE,
+    WM_MOUSEWHEEL, WM_NCCREATE, WM_NCLBUTTONDOWN, WM_QUERYENDSESSION, WM_RBUTTONUP, WM_TIMER,
+    WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW,
+    WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
 };
 use windows::core::{PCWSTR, Result as WinResult, implement, w};
 
+use crate::animator::{DropEventKind, DropToastState};
 use crate::crash_recovery::{CrashManifest, recover_orphans_with};
 use crate::geometry::{HeaderButtonKind, header_button_rects};
 use crate::platform::win32::{
@@ -80,8 +82,9 @@ use crate::platform::{
 };
 use crate::renderer::DimScrimFade;
 use crate::renderer::d2d::{
-    CloseAnimFrame, D2DGraphicsContext, D2DWindowSurface, DrawerHeaderVisual, IconPixels,
-    PillSlotVisual, extract_window_icon_bgra, is_device_lost_error,
+    CloseAnimFrame, D2DGraphicsContext, D2DWindowSurface, DrawerHeaderVisual, DropToastVisual,
+    IconPixels, PillSlotVisual, drop_toast_capsule_rect, extract_window_icon_bgra,
+    is_device_lost_error,
 };
 use crate::state::EdgeStashEngine;
 use crate::trigger::{
@@ -89,8 +92,8 @@ use crate::trigger::{
     EdgeBumpStateMachine, EdgeHoverStateMachine, StripScrollDecision, allows_pill_click,
     allows_pill_hover, allows_strip_hover, area_scroll_shade_rect, compute_churn_preview_rect,
     compute_dim_scrim_insert_after, compute_edge_band_rect_inset, detect_near_edge_ext,
-    edge_pill_rect_for_style, hit_test_pill_slot_index, is_in_area_scroll_line,
-    is_strip_input_transparent, should_pill_be_visible, trigger_strip_rect,
+    drop_toast_host_rect, edge_pill_rect_for_style, hit_test_pill_slot_index,
+    is_in_area_scroll_line, is_strip_input_transparent, should_pill_be_visible, trigger_strip_rect,
 };
 
 const WM_MOUSELEAVE: u32 = 0x02A3;
@@ -111,6 +114,7 @@ const WM_APP_GLOBAL_MOUSEMOVE: u32 = WM_APP + 14;
 const WM_APP_EDGE_WHEEL: u32 = WM_APP + 15;
 const WM_APP_WIN_MINIMIZE: u32 = WM_APP + 16;
 const WM_APP_APPBAR: u32 = WM_APP + 17;
+const WM_APP_WIN_NAMECHANGE: u32 = WM_APP + 18;
 
 const TIMER_DISMISS_CHECK: usize = 1;
 const TIMER_EDGE_HOVER: usize = 2;
@@ -219,6 +223,7 @@ struct LowLevelMouseSnapshot {
 
 thread_local! {
     static OPEN_STASHED_HWNDS: RefCell<HashSet<isize>> = RefCell::new(HashSet::new());
+    static COLLAPSED_STASHED_HWNDS: RefCell<HashSet<isize>> = RefCell::new(HashSet::new());
     static LL_MOUSE_STATE: RefCell<LowLevelMouseSnapshot> = RefCell::new(LowLevelMouseSnapshot::default());
 }
 
@@ -702,6 +707,15 @@ struct ActiveCloseAnim {
     duration_ms: u64,
 }
 
+struct ActiveDropToast {
+    state: DropToastState,
+    title: String,
+    icon: Option<IconPixels>,
+    target_hwnd: Option<WindowHandle>,
+    attention_count: u32,
+    hovered: bool,
+}
+
 fn set_hwnd_ex_transparent(hwnd: HWND, transparent: bool) {
     unsafe {
         let ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
@@ -728,6 +742,7 @@ struct OverlayWindowState {
     d2d: Option<D2DGraphicsContext>,
     pill_style: EdgePillStyle,
     auto_hide_pill: bool,
+    show_attention_pill: bool,
     dim_fade_duration_ms: u32,
     dim_fade: DimScrimFade,
     drag_transparent: bool,
@@ -741,6 +756,7 @@ struct OverlayWindowState {
     churn_previews: HashMap<ChurnZoneId, (HWND, D2DWindowSurface, Rect)>,
     icon_cache: HashMap<WindowHandle, IconPixels>,
     close_anims: HashMap<(String, ScreenEdge), ActiveCloseAnim>,
+    drop_toasts: HashMap<(String, ScreenEdge), ActiveDropToast>,
     monitors: Vec<MonitorInfo>,
     clock: SystemClock,
     msg_hwnd: HWND,
@@ -759,6 +775,7 @@ impl OverlayWindowState {
         msg_hwnd: HWND,
         pill_style: EdgePillStyle,
         auto_hide_pill: bool,
+        show_attention_pill: bool,
         dim_fade_duration_ms: u32,
         monitors: Vec<MonitorInfo>,
     ) -> Self {
@@ -766,6 +783,7 @@ impl OverlayWindowState {
             d2d: D2DGraphicsContext::new().ok(),
             pill_style,
             auto_hide_pill,
+            show_attention_pill,
             dim_fade_duration_ms,
             dim_fade: DimScrimFade::default(),
             drag_transparent: false,
@@ -779,6 +797,7 @@ impl OverlayWindowState {
             churn_previews: HashMap::new(),
             icon_cache: HashMap::new(),
             close_anims: HashMap::new(),
+            drop_toasts: HashMap::new(),
             monitors,
             clock: SystemClock::new(),
             msg_hwnd,
@@ -886,21 +905,58 @@ impl OverlayWindowState {
     }
 
     fn rebuild_trigger_strips(&mut self, enable_triggers: bool) {
-        for (_, strip) in self.strips.drain() {
-            unsafe {
-                let _ = DestroyWindow(strip.hwnd);
-            }
-        }
         if !enable_triggers {
+            for (_, strip) in self.strips.drain() {
+                unsafe {
+                    let _ = DestroyWindow(strip.hwnd);
+                }
+            }
             return;
+        }
+        let valid_keys: HashSet<(String, ScreenEdge)> = self
+            .monitors
+            .iter()
+            .flat_map(|mon| {
+                ScreenEdge::ALL
+                    .into_iter()
+                    .map(move |e| (mon.id.clone(), e))
+            })
+            .collect();
+        let stale: Vec<(String, ScreenEdge)> = self
+            .strips
+            .keys()
+            .filter(|k| !valid_keys.contains(k))
+            .cloned()
+            .collect();
+        for k in stale {
+            if let Some(strip) = self.strips.remove(&k) {
+                unsafe {
+                    let _ = DestroyWindow(strip.hwnd);
+                }
+            }
         }
         for mon in &self.monitors {
             for edge in ScreenEdge::ALL {
+                let key = (mon.id.clone(), edge);
                 let r = trigger_strip_rect(mon, edge, 1);
+                if let Some(existing) = self.strips.get(&key) {
+                    unsafe {
+                        let _ = SetWindowPos(
+                            existing.hwnd,
+                            HWND_TOPMOST,
+                            r.left,
+                            r.top,
+                            r.width().max(1),
+                            r.height().max(1),
+                            SWP_NOACTIVATE,
+                        );
+                    }
+                    continue;
+                }
                 if let Ok(hwnd) = create_trigger_strip_window(&self.trigger_class, r, self.msg_hwnd)
                 {
                     self.strips.insert(
-                        (mon.id.clone(), edge),
+                        key,
                         StripMeta {
                             hwnd,
                             monitor_id: mon.id.clone(),
@@ -1225,11 +1281,11 @@ impl OverlayWindowState {
             return;
         };
         let key = (monitor_id.to_string(), edge);
+        let now_ms = self.clock.now_ms();
         let anim_progress = self.close_anims.get(&key).map(|a| {
-            let elapsed = self.clock.now_ms().saturating_sub(a.started_at_ms);
+            let elapsed = now_ms.saturating_sub(a.started_at_ms);
             (elapsed as f32 / a.duration_ms as f32).clamp(0.0, 1.0)
         });
-        let is_animating = anim_progress.is_some();
 
         let desired = self
             .desired_pills
@@ -1245,13 +1301,42 @@ impl OverlayWindowState {
                 attention_count: 0,
             });
 
+        // If the drawer is open, dismiss any Attention drop toast so it never floats over the open drawer
+        if desired.is_open
+            && self
+                .drop_toasts
+                .get(&key)
+                .is_some_and(|dt| dt.state.kind == DropEventKind::Attention)
+        {
+            self.drop_toasts.remove(&key);
+        }
+
+        let sampled_drop = if !desired.is_open {
+            if let Some(dt) = self.drop_toasts.get_mut(&key) {
+                if let Some(frame) = dt.state.sample(now_ms, dt.hovered) {
+                    Some((frame, dt.title.clone(), dt.icon.clone(), dt.attention_count))
+                } else {
+                    self.drop_toasts.remove(&key);
+                    None
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
+        let is_drop_active = sampled_drop.is_some();
+        let is_animating = is_drop_active || anim_progress.is_some();
+        let effective_attention = self.show_attention_pill && desired.attention_count > 0;
+
         let should_show = should_pill_be_visible(
             self.pill_style,
             self.auto_hide_pill,
             desired.slot_count,
             desired.is_open,
             is_animating,
-            desired.attention_count > 0,
+            effective_attention,
         );
 
         if !should_show {
@@ -1266,7 +1351,9 @@ impl OverlayWindowState {
             return;
         }
 
-        let target_rect = if !desired.is_open && desired.attention_count > 0 {
+        let target_rect = if is_drop_active {
+            drop_toast_host_rect(&mon, edge)
+        } else if !desired.is_open && effective_attention {
             edge_pill_rect_for_style(&mon, edge, EdgePillStyle::AppIconsStack, 1)
         } else {
             edge_pill_rect_for_style(&mon, edge, self.pill_style, desired.slot_count.max(1))
@@ -1359,34 +1446,52 @@ impl OverlayWindowState {
                 let _ = ShowWindow(pill.hwnd, SW_SHOWNOACTIVATE);
             }
             pill.visible = true;
-            let frame = close_anim_owned.as_ref().map(|(p, icon)| CloseAnimFrame {
-                progress: *p,
-                icon: icon.as_ref(),
-            });
-            let alert_idx = desired.needs_attention.iter().position(|&a| a).unwrap_or(0);
-            let now_ms = self.clock.now_ms();
-            let (render_visuals, render_slot_count, render_active_index) =
-                if !desired.is_open && desired.attention_count > 0 {
-                    let single_visual = visuals
-                        .get(alert_idx)
-                        .cloned()
-                        .into_iter()
-                        .collect::<Vec<_>>();
-                    (single_visual, 1, 0)
-                } else {
-                    (visuals, pill.slot_count, pill.active_index)
-                };
-            let _ = pill.surface.render_pill(
-                pill.rect.width().max(1) as u32,
-                pill.rect.height().max(1) as u32,
-                pill_style,
-                &render_visuals,
-                render_slot_count,
-                render_active_index,
-                frame,
-                desired.attention_count,
-                now_ms,
-            );
+            if let Some((frame, toast_title, toast_icon, toast_att_count)) = sampled_drop {
+                let _ = pill.surface.render_pill_drop_toast(
+                    pill.rect.width().max(1) as u32,
+                    pill.rect.height().max(1) as u32,
+                    &DropToastVisual {
+                        edge,
+                        frame,
+                        icon: toast_icon.as_ref(),
+                        title: &toast_title,
+                        attention_count: toast_att_count.max(desired.attention_count),
+                        dpi: mon.dpi,
+                    },
+                );
+            } else {
+                let frame = close_anim_owned.as_ref().map(|(p, icon)| CloseAnimFrame {
+                    progress: *p,
+                    icon: icon.as_ref(),
+                });
+                let alert_idx = desired.needs_attention.iter().position(|&a| a).unwrap_or(0);
+                let (render_visuals, render_slot_count, render_active_index) =
+                    if !desired.is_open && effective_attention {
+                        let single_visual = visuals
+                            .get(alert_idx)
+                            .cloned()
+                            .into_iter()
+                            .collect::<Vec<_>>();
+                        (single_visual, 1, 0)
+                    } else {
+                        (visuals, pill.slot_count, pill.active_index)
+                    };
+                let _ = pill.surface.render_pill(
+                    pill.rect.width().max(1) as u32,
+                    pill.rect.height().max(1) as u32,
+                    pill_style,
+                    &render_visuals,
+                    render_slot_count,
+                    render_active_index,
+                    frame,
+                    if self.show_attention_pill {
+                        desired.attention_count
+                    } else {
+                        0
+                    },
+                    now_ms,
+                );
+            }
         }
         self.ensure_overlays_topmost();
     }
@@ -1400,16 +1505,28 @@ impl OverlayWindowState {
             .map(|(k, _anim)| k.clone())
             .collect();
 
+        let mut synced_keys: HashSet<(String, ScreenEdge)> = HashSet::new();
         for k in finished {
             self.close_anims.remove(&k);
+            synced_keys.insert(k.clone());
             self.sync_pill(&k.0, k.1);
         }
 
-        let remaining: Vec<(String, ScreenEdge)> = self.close_anims.keys().cloned().collect();
-        for k in remaining {
-            self.sync_pill(&k.0, k.1);
+        let remaining_close: Vec<(String, ScreenEdge)> = self.close_anims.keys().cloned().collect();
+        for k in remaining_close {
+            if synced_keys.insert(k.clone()) {
+                self.sync_pill(&k.0, k.1);
+            }
         }
-        !self.close_anims.is_empty()
+
+        let drop_keys: Vec<(String, ScreenEdge)> = self.drop_toasts.keys().cloned().collect();
+        for k in drop_keys {
+            if synced_keys.insert(k.clone()) {
+                self.sync_pill(&k.0, k.1);
+            }
+        }
+
+        !self.close_anims.is_empty() || !self.drop_toasts.is_empty()
     }
 
     fn set_area_scroll_shade(&mut self, monitor_id: &str, edge: ScreenEdge, visible: bool) {
@@ -1539,28 +1656,81 @@ impl VisualOverlayApi for SharedOverlayBridge {
                         },
                     );
                 }
-                if attention_count > 0 {
+                if attention_count > 0 && st.show_attention_pill {
                     unsafe {
                         let _ = SetTimer(st.msg_hwnd, TIMER_ATTENTION_PULSE, 33, None);
                     }
                 }
                 st.sync_pill(&monitor_id, edge);
             }
+            PillOverlayEvent::TriggerAttentionDrop {
+                monitor_id,
+                edge,
+                target_hwnd,
+                title,
+                attention_count,
+            } => {
+                if !st.show_attention_pill {
+                    return;
+                }
+                if st.icon_cache.get(&target_hwnd).is_none_or(|i| i.width <= 1)
+                    && let Some(real_icon) = extract_window_icon_bgra(target_hwnd.to_hwnd())
+                {
+                    st.icon_cache.insert(target_hwnd, real_icon);
+                }
+                let icon = st
+                    .icon_cache
+                    .get(&target_hwnd)
+                    .filter(|i| i.width > 1)
+                    .cloned();
+                let now_ms = st.clock.now_ms();
+                let key = (monitor_id.clone(), edge);
+                match st.drop_toasts.get_mut(&key) {
+                    Some(existing) if existing.state.kind == DropEventKind::Attention => {
+                        existing.state.retrigger(DropEventKind::Attention, now_ms);
+                        existing.title = title;
+                        existing.icon = icon;
+                        existing.target_hwnd = Some(target_hwnd);
+                        existing.attention_count = attention_count;
+                    }
+                    _ => {
+                        st.drop_toasts.insert(
+                            key,
+                            ActiveDropToast {
+                                state: DropToastState::new(DropEventKind::Attention, now_ms),
+                                title,
+                                icon,
+                                target_hwnd: Some(target_hwnd),
+                                attention_count,
+                                hovered: false,
+                            },
+                        );
+                    }
+                }
+                st.sync_pill(&monitor_id, edge);
+                unsafe {
+                    let _ = SetTimer(st.msg_hwnd, TIMER_CLOSE_ANIM, 16, None);
+                }
+            }
             PillOverlayEvent::WindowClosedAnimation {
                 monitor_id,
                 edge,
                 closed_hwnd,
-                closed_title: _,
+                closed_title,
             } => {
                 let icon = st.icon_cache.remove(&closed_hwnd).filter(|i| i.width > 1);
-                let started_at_ms = st.clock.now_ms();
+                let now_ms = st.clock.now_ms();
                 let key = (monitor_id.clone(), edge);
-                st.close_anims.insert(
+                st.close_anims.remove(&key);
+                st.drop_toasts.insert(
                     key,
-                    ActiveCloseAnim {
+                    ActiveDropToast {
+                        state: DropToastState::new(DropEventKind::WindowClosed, now_ms),
+                        title: closed_title,
                         icon,
-                        started_at_ms,
-                        duration_ms: 550,
+                        target_hwnd: None,
+                        attention_count: 0,
+                        hovered: false,
                     },
                 );
                 st.sync_pill(&monitor_id, edge);
@@ -1956,6 +2126,7 @@ impl DaemonController {
             let mut ov = self.overlays.borrow_mut();
             ov.pill_style = new_cfg.edge_pill_style;
             ov.auto_hide_pill = new_cfg.auto_hide_pill;
+            ov.show_attention_pill = new_cfg.show_attention_pill;
             ov.dim_fade_duration_ms = new_cfg.dim_fade_duration_ms;
         }
         self.engine.update_config(new_cfg);
@@ -2012,10 +2183,16 @@ impl DaemonController {
 
     fn sync_open_stashed_hwnds(&self) {
         let open = self.engine.open_stashed_hwnds();
+        let collapsed = self.engine.collapsed_stashed_hwnds();
         OPEN_STASHED_HWNDS.with(|cell| {
             let mut set = cell.borrow_mut();
             set.clear();
             set.extend(open);
+        });
+        COLLAPSED_STASHED_HWNDS.with(|cell| {
+            let mut set = cell.borrow_mut();
+            set.clear();
+            set.extend(collapsed.iter().map(|h| h.0));
         });
     }
 
@@ -2579,13 +2756,25 @@ impl DaemonController {
         let Some((mon_id, edge)) = self.overlays.borrow().find_pill_by_hwnd(pill_hwnd) else {
             return;
         };
-        let has_attention = self
-            .overlays
-            .borrow()
-            .pills
-            .get(&(mon_id.clone(), edge))
-            .is_some_and(|p| !p.is_open && p.attention_count > 0);
-        if has_attention || allows_pill_hover(self.engine.config().gesture_mode) {
+        let (has_drop_toast, has_attention) = {
+            let mut ov = self.overlays.borrow_mut();
+            let key = (mon_id.clone(), edge);
+            let dt = if let Some(toast) = ov.drop_toasts.get_mut(&key) {
+                toast.hovered = true;
+                true
+            } else {
+                false
+            };
+            let att = ov
+                .pills
+                .get(&key)
+                .is_some_and(|p| !p.is_open && p.attention_count > 0);
+            (dt, att)
+        };
+        // Wait for user click while a liquid-drop toast is showcased unless EdgeHover / pill hover applies without active toast
+        if !has_drop_toast
+            && (has_attention || allows_pill_hover(self.engine.config().gesture_mode))
+        {
             self.arm_or_trigger_hover(mon_id, edge, true, false);
         }
     }
@@ -2602,6 +2791,62 @@ impl DaemonController {
         let Some((mon_id, edge, style, rect, slot_count)) = info else {
             return;
         };
+        let dpi = unsafe {
+            let d = GetDpiForWindow(pill_hwnd);
+            if d == 0 { 96 } else { d }
+        };
+        let cx = (lparam.0 & 0xFFFF) as i16 as i32;
+        let cy = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
+
+        // If an Attention liquid-drop toast is active and clicked inside its capsule, open the alerting window immediately
+        let drop_click_target = {
+            let mut ov = self.overlays.borrow_mut();
+            let now_ms = ov.clock.now_ms();
+            let key = (mon_id.clone(), edge);
+            if let Some(dt) = ov.drop_toasts.get_mut(&key)
+                && dt.state.kind == DropEventKind::Attention
+                && let Some(frame) = dt.state.sample(now_ms, true)
+            {
+                let cap = drop_toast_capsule_rect(
+                    rect.width().max(1) as f32,
+                    rect.height().max(1) as f32,
+                    edge,
+                    frame.emerge,
+                    dpi,
+                );
+                let in_cap = (cx as f32) >= cap.left
+                    && (cx as f32) <= cap.right
+                    && (cy as f32) >= cap.top
+                    && (cy as f32) <= cap.bottom;
+                if in_cap {
+                    let target_h = dt.target_hwnd;
+                    ov.drop_toasts.remove(&key);
+                    Some(target_h)
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        };
+        if let Some(target_h) = drop_click_target {
+            let target_idx = {
+                let ov = self.overlays.borrow();
+                ov.pills.get(&(mon_id.clone(), edge)).and_then(|p| {
+                    target_h
+                        .and_then(|th| p.window_handles.iter().position(|&h| h == th))
+                        .or_else(|| p.needs_attention.iter().position(|&a| a))
+                })
+            }
+            .unwrap_or(0);
+            let _ = self
+                .engine
+                .select_and_open_slot(Some(&mon_id), edge, target_idx, true);
+            self.sync_overlay_handles_to_engine();
+            self.update_dismiss_timer();
+            return;
+        }
+
         let attention_target = {
             let ov = self.overlays.borrow();
             ov.pills.get(&(mon_id.clone(), edge)).and_then(|p| {
@@ -2615,12 +2860,6 @@ impl DaemonController {
         if attention_target.is_none() && !allows_pill_click(self.engine.config().gesture_mode) {
             return;
         }
-        let dpi = unsafe {
-            let d = GetDpiForWindow(pill_hwnd);
-            if d == 0 { 96 } else { d }
-        };
-        let cx = (lparam.0 & 0xFFFF) as i16 as i32;
-        let cy = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
         if let Some(target_idx) = attention_target {
             let _ = self
                 .engine
@@ -2863,6 +3102,14 @@ impl DaemonController {
     fn handle_pill_mouse_leave(&mut self, pill_hwnd: HWND) {
         let hit = self.overlays.borrow().find_pill_by_hwnd(pill_hwnd);
         if let Some((mon_id, edge)) = hit {
+            if let Some(dt) = self
+                .overlays
+                .borrow_mut()
+                .drop_toasts
+                .get_mut(&(mon_id.clone(), edge))
+            {
+                dt.hovered = false;
+            }
             self.handle_edge_pointer_leave(&mon_id, edge);
         }
     }
@@ -3239,6 +3486,17 @@ unsafe extern "system" fn win_event_proc(
             }
             WM_APP_WIN_LOCATIONCHANGE
         }
+        EVENT_OBJECT_NAMECHANGE => {
+            if id_child != CHILDID_SELF as i32 {
+                return;
+            }
+            let raw = hwnd.0 as isize;
+            let tracked = COLLAPSED_STASHED_HWNDS.with(|cell| cell.borrow().contains(&raw));
+            if !tracked {
+                return;
+            }
+            WM_APP_WIN_NAMECHANGE
+        }
         _ => return,
     };
     unsafe {
@@ -3459,6 +3717,18 @@ unsafe extern "system" fn main_wnd_proc(
             ctrl.engine.on_window_destroyed(h);
             ctrl.sync_overlay_handles_to_engine();
             ctrl.update_dismiss_timer();
+            LRESULT(0)
+        }
+        WM_APP_WIN_NAMECHANGE => {
+            let h = WindowHandle(wparam.0 as isize);
+            let now = ctrl.clock.now_ms();
+            if ctrl.engine.on_window_title_changed(h, now).is_some() {
+                ctrl.attention_pulse_count = 0;
+                unsafe {
+                    let _ = SetTimer(ctrl.msg_hwnd, TIMER_ATTENTION_PULSE, 33, None);
+                }
+            }
+            ctrl.sync_overlay_handles_to_engine();
             LRESULT(0)
         }
         WM_APP_GLOBAL_MOUSEMOVE => {
@@ -3695,24 +3965,61 @@ unsafe extern "system" fn main_wnd_proc(
         }
         msg if msg == WM_SHELLHOOK_MSG.load(Ordering::Relaxed) && msg != 0 => {
             let code = wparam.0 as u32;
+            const HSHELL_REDRAW: u32 = 0x0006;
             const HSHELL_FLASH: u32 = 0x8006;
             const HSHELL_RUDEAPPACTIVATED: u32 = 0x8004;
-            if code == HSHELL_FLASH || code == HSHELL_RUDEAPPACTIVATED {
-                let target_hwnd = HWND(lparam.0 as *mut _);
-                let now = ctrl.clock.now_ms();
-                if let Some((_mon, _edge, _slot)) = ctrl
-                    .engine
-                    .handle_window_attention(WindowHandle::from_hwnd(target_hwnd), now)
-                {
-                    ctrl.attention_pulse_count = 0;
-                    unsafe {
-                        let _ = SetTimer(ctrl.msg_hwnd, TIMER_ATTENTION_PULSE, 33, None);
+            let raw_hwnd = HWND(lparam.0 as *mut _);
+            if !raw_hwnd.0.is_null() {
+                let mut candidates = [raw_hwnd, HWND::default(), HWND::default()];
+                unsafe {
+                    candidates[1] = GetAncestor(raw_hwnd, GA_ROOTOWNER);
+                    candidates[2] = GetAncestor(raw_hwnd, GA_ROOT);
+                }
+                let matched_hwnd = candidates.into_iter().find(|h| {
+                    !h.0.is_null() && ctrl.engine.is_window_stashed(WindowHandle::from_hwnd(*h))
+                });
+                if let Some(target_hwnd) = matched_hwnd {
+                    let is_caption_flashing = if code == HSHELL_REDRAW {
+                        let mut wi = WINDOWINFO {
+                            cbSize: size_of::<WINDOWINFO>() as u32,
+                            ..Default::default()
+                        };
+                        unsafe {
+                            GetWindowInfo(target_hwnd, &mut wi).is_ok()
+                                && (wi.dwWindowStatus & 0x0001) != 0
+                        }
+                    } else {
+                        false
+                    };
+                    if code == HSHELL_FLASH
+                        || code == HSHELL_RUDEAPPACTIVATED
+                        || is_caption_flashing
+                    {
+                        let now = ctrl.clock.now_ms();
+                        if ctrl
+                            .engine
+                            .handle_window_attention(WindowHandle::from_hwnd(target_hwnd), now)
+                            .is_some()
+                        {
+                            ctrl.attention_pulse_count = 0;
+                            unsafe {
+                                let _ = SetTimer(ctrl.msg_hwnd, TIMER_ATTENTION_PULSE, 33, None);
+                            }
+                        }
                     }
                 }
             }
             LRESULT(0)
         }
         msg if msg == WM_TASKBAR_CREATED_MSG.load(Ordering::Relaxed) && msg != 0 => {
+            let shell_msg = WM_SHELLHOOK_MSG.load(Ordering::Relaxed);
+            if shell_msg != 0 {
+                unsafe {
+                    let _ = RegisterShellHookWindow(ctrl.msg_hwnd);
+                    let _ =
+                        ChangeWindowMessageFilterEx(ctrl.msg_hwnd, shell_msg, MSGFLT_ALLOW, None);
+                }
+            }
             if ctrl.tray_active || ctrl.tray_retries_remaining > 0 {
                 if !add_tray_icon(ctrl.msg_hwnd) {
                     ctrl.tray_retries_remaining = 5;
@@ -4024,8 +4331,23 @@ fn spawn_ipc_thread(
                 })
             });
 
-            if res.is_err() || saw_shutdown {
-                break;
+            match res {
+                Ok(_) if saw_shutdown => break,
+                Ok(_) => {}
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        std::io::ErrorKind::TimedOut
+                            | std::io::ErrorKind::WouldBlock
+                            | std::io::ErrorKind::BrokenPipe
+                            | std::io::ErrorKind::UnexpectedEof
+                            | std::io::ErrorKind::ConnectionReset
+                            | std::io::ErrorKind::Interrupted
+                    ) =>
+                {
+                    continue;
+                }
+                Err(_) => break,
             }
         }
         ipc_finished.store(true, Ordering::Release);
@@ -4218,6 +4540,7 @@ pub fn run_daemon_with_options(
         msg_hwnd,
         cfg.edge_pill_style,
         cfg.auto_hide_pill,
+        cfg.show_attention_pill,
         cfg.dim_fade_duration_ms,
         monitors,
     )));
@@ -4290,6 +4613,7 @@ pub fn run_daemon_with_options(
             (EVENT_SYSTEM_MINIMIZESTART, EVENT_SYSTEM_MINIMIZEEND),
             (EVENT_OBJECT_DESTROY, EVENT_OBJECT_DESTROY),
             (EVENT_OBJECT_LOCATIONCHANGE, EVENT_OBJECT_LOCATIONCHANGE),
+            (EVENT_OBJECT_NAMECHANGE, EVENT_OBJECT_NAMECHANGE),
         ];
         for (min_ev, max_ev) in ranges {
             let h = unsafe {

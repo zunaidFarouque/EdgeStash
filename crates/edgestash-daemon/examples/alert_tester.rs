@@ -13,13 +13,14 @@ use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DispatchMessageW, FLASHW_ALL, FLASHW_TIMERNOFG, FLASHWINFO,
     FlashWindowEx, GetClientRect, GetMessageW, IDC_ARROW, IDI_APPLICATION, KillTimer, LoadCursorW,
-    LoadIconW, MSG, PostQuitMessage, RegisterClassW, SW_SHOW, SetTimer, ShowWindow,
-    TranslateMessage, WM_CREATE, WM_DESTROY, WM_KEYDOWN, WM_LBUTTONDOWN, WM_PAINT, WM_TIMER,
-    WNDCLASSW, WS_OVERLAPPEDWINDOW, WS_VISIBLE,
+    LoadIconW, MSG, PostQuitMessage, RegisterClassW, SW_SHOW, SetTimer, SetWindowTextW, ShowWindow,
+    TranslateMessage, WM_ACTIVATE, WM_CREATE, WM_DESTROY, WM_KEYDOWN, WM_LBUTTONDOWN, WM_PAINT,
+    WM_TIMER, WNDCLASSW, WS_OVERLAPPEDWINDOW, WS_VISIBLE,
 };
-use windows::core::w;
+use windows::core::{PCWSTR, w};
 
 static COUNTDOWN_SECS: AtomicI32 = AtomicI32::new(30);
+static UNREAD_COUNT: AtomicI32 = AtomicI32::new(0);
 static LAST_FLASH_DESC: Mutex<Option<String>> = Mutex::new(None);
 
 unsafe extern "system" fn wnd_proc(
@@ -36,11 +37,13 @@ unsafe extern "system" fn wnd_proc(
             println!("  EdgeStash Alert Tester Started!");
             println!("============================================================");
             println!("Instructions:");
-            println!("1. Stash this window at any edge (e.g. Win+Right, or bump).");
+            println!(
+                "1. Stash this window at any edge (e.g. Ctrl+Alt+Shift+Right, or Shift+Drag)."
+            );
             println!("2. Wait for the 30-second countdown (or press SPACE / click to flash now).");
-            println!("3. Watch the EdgeStash pill at that edge: it will pulse amber and");
-            println!("   show the notification dot, simulating an incoming chat message!");
-            println!("4. Hover or open the drawer: the notification clears automatically.");
+            println!("3. Watch the EdgeStash edge pill smoothly emerge with an amber pulse");
+            println!("   and unread alert, then retract cleanly!");
+            println!("4. Click the drop or open the drawer: the alert clears automatically.");
             println!("============================================================\n");
             LRESULT(0)
         }
@@ -108,6 +111,18 @@ unsafe extern "system" fn wnd_proc(
             }
             LRESULT(0)
         }
+        WM_ACTIVATE => {
+            if (wparam.0 & 0xFFFF) != 0 && UNREAD_COUNT.swap(0, Ordering::SeqCst) > 0 {
+                let wide: Vec<u16> = "EdgeStash Alert Tester (Messenger/Slack Simulator)\0"
+                    .encode_utf16()
+                    .collect();
+                unsafe {
+                    let _ = SetWindowTextW(hwnd, PCWSTR(wide.as_ptr()));
+                }
+                let _ = unsafe { InvalidateRect(hwnd, None, false) };
+            }
+            LRESULT(0)
+        }
         WM_DESTROY => {
             unsafe {
                 let _ = KillTimer(hwnd, 1);
@@ -120,6 +135,9 @@ unsafe extern "system" fn wnd_proc(
 }
 
 fn trigger_flash(hwnd: HWND, reason: &str) {
+    let unread = UNREAD_COUNT.fetch_add(1, Ordering::SeqCst) + 1;
+    let title = format!("({unread}) EdgeStash Alert Tester — New Message!\0");
+    let wide_title: Vec<u16> = title.encode_utf16().collect();
     let fwi = FLASHWINFO {
         cbSize: size_of::<FLASHWINFO>() as u32,
         hwnd,
@@ -128,9 +146,10 @@ fn trigger_flash(hwnd: HWND, reason: &str) {
         dwTimeout: 0,
     };
     unsafe {
+        let _ = SetWindowTextW(hwnd, PCWSTR(wide_title.as_ptr()));
         let _ = FlashWindowEx(&fwi);
     }
-    let desc = format!("Flashed at {:?} ({})", Instant::now(), reason);
+    let desc = format!("Alert #{unread} at {:?} ({reason})", Instant::now());
     println!("[NOTIFICATION TRIGGERED] {desc}");
     if let Ok(mut lock) = LAST_FLASH_DESC.lock() {
         *lock = Some(desc);

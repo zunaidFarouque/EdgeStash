@@ -35,6 +35,7 @@ enum WorkerEvent {
         refresh_res: Option<std::io::Result<IpcResponse>>,
     },
     ReloadCompleted(std::io::Result<IpcResponse>),
+    PreviewChurnCompleted(std::io::Result<IpcResponse>),
 }
 
 /// Interactive `eframe` desktop GUI for EdgeStash settings & live slot control.
@@ -51,6 +52,8 @@ pub struct EdgeStashApp {
     pub show_churn_visualizer: bool,
     pub preview_zone: Option<ChurnZoneId>,
     last_churn_preview_params: Option<(bool, Option<ChurnZoneId>, i32, i32, i32)>,
+    last_preview_retry_at: Option<Instant>,
+    was_minimized: bool,
     save_debounce_deadline: Option<Instant>,
     pub show_save_preset_dialog: bool,
     pub preset_name_input: String,
@@ -108,7 +111,8 @@ impl EdgeStashApp {
                                 }
                             }
                         }
-                        let _ = client.send_request(&req);
+                        let preview_res = client.send_request(&req);
+                        let _ = event_tx.send(WorkerEvent::PreviewChurnCompleted(preview_res));
                         if let Some(other) = next_job {
                             match other {
                                 WorkerJob::Poll => {
@@ -168,6 +172,8 @@ impl EdgeStashApp {
             show_churn_visualizer: false,
             preview_zone: Some(ChurnZoneId::TopRightDown),
             last_churn_preview_params: None,
+            last_preview_retry_at: None,
+            was_minimized: false,
             save_debounce_deadline: None,
             show_save_preset_dialog: false,
             preset_name_input: String::new(),
@@ -186,6 +192,12 @@ impl EdgeStashApp {
             self.model.draft_config.churn_diagonal_angle_deg,
         );
         if self.last_churn_preview_params != Some(current) {
+            if let Some(last_retry) = self.last_preview_retry_at
+                && last_retry.elapsed() < Duration::from_millis(800)
+                && current.0
+            {
+                return;
+            }
             self.last_churn_preview_params = Some(current);
             let _ = self.job_tx.send(WorkerJob::PreviewChurnVisual(
                 IpcRequest::PreviewChurnVisual {
@@ -221,8 +233,17 @@ impl EdgeStashApp {
         while let Ok(ev) = self.event_rx.try_recv() {
             match ev {
                 WorkerEvent::Polled { ping, status } => {
+                    let was_connected =
+                        matches!(self.model.connection, DaemonConnection::Connected { .. });
                     self.poll_in_flight = false;
                     self.model.apply_poll_outcome(ping, status);
+                    if !was_connected
+                        && matches!(self.model.connection, DaemonConnection::Connected { .. })
+                        && self.show_churn_visualizer
+                    {
+                        self.last_churn_preview_params = None;
+                        self.last_preview_retry_at = None;
+                    }
                 }
                 WorkerEvent::ActionCompleted {
                     was_shutdown,
@@ -234,6 +255,15 @@ impl EdgeStashApp {
                 }
                 WorkerEvent::ReloadCompleted(res) => {
                     self.model.apply_reload_outcome(res);
+                }
+                WorkerEvent::PreviewChurnCompleted(res) => {
+                    if res.is_err() {
+                        // Invalidate cache so toggling or daemon recovery re-sends the preview cleanly.
+                        self.last_churn_preview_params = None;
+                        self.last_preview_retry_at = Some(Instant::now());
+                    } else {
+                        self.last_preview_retry_at = None;
+                    }
                 }
             }
         }
@@ -2099,9 +2129,16 @@ impl EdgeStashApp {
 impl eframe::App for EdgeStashApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         if ctx.input(|i| i.viewport().minimized == Some(true)) {
+            self.was_minimized = true;
             thread::sleep(Duration::from_millis(100));
             ctx.request_repaint_after(Duration::from_millis(200));
             return;
+        }
+        if self.was_minimized {
+            self.was_minimized = false;
+            if self.show_churn_visualizer {
+                self.last_churn_preview_params = None;
+            }
         }
 
         self.drain_worker_events();

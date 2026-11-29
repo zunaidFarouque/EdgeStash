@@ -1436,8 +1436,88 @@ pub fn is_strip_input_transparent(
     }
 }
 
+/// Computes the fixed DirectComposition bounding canvas for a liquid-drop notification/close toast
+/// anchored flush to `edge` on `mon`.
+pub fn drop_toast_host_rect(mon: &MonitorInfo, edge: ScreenEdge) -> Rect {
+    let w = mon.work_rect;
+    let dpi_scale = mon.dpi.max(96) as i32;
+    let scale = |px: i32| ((px * dpi_scale) / 96).max(px);
+    if edge.is_vertical_edge() {
+        let host_w = scale(136).min(w.width().max(64));
+        let host_h = scale(152).min(w.height().max(80));
+        let cy = w.top + (w.height() - host_h) / 2;
+        match edge {
+            ScreenEdge::Left => Rect::new(w.left, cy, w.left + host_w, cy + host_h),
+            ScreenEdge::Right => Rect::new(w.right - host_w, cy, w.right, cy + host_h),
+            _ => unreachable!(),
+        }
+    } else {
+        let host_w = scale(224).min(w.width().max(80));
+        let host_h = scale(76).min(w.height().max(56));
+        let cx = w.left + (w.width() - host_w) / 2;
+        match edge {
+            ScreenEdge::Top => Rect::new(cx, w.top, cx + host_w, w.top + host_h),
+            ScreenEdge::Bottom => Rect::new(cx, w.bottom - host_h, cx + host_w, w.bottom),
+            _ => unreachable!(),
+        }
+    }
+}
+
+/// Detects whether a collapsed stashed window's title transition represents an incoming unread/alert badge
+/// (e.g. `(1) Slack`, `[2] Discord`, `* Messenger`, `• WhatsApp`) rather than benign media/clock text.
+pub fn is_attention_title_change(old_title: &str, new_title: &str) -> bool {
+    let old_t = old_title.trim();
+    let new_t = new_title.trim();
+    if new_t.is_empty() || old_t == new_t {
+        return false;
+    }
+
+    fn leading_badge(title: &str) -> Option<&str> {
+        let t = title.trim_start();
+        if let Some(rest) = t.strip_prefix('(')
+            && let Some(idx) = rest.find(')')
+        {
+            let inner = rest[..idx].trim();
+            if !inner.is_empty() && inner.chars().all(|c| c.is_ascii_digit() || c == '+') {
+                return Some(&t[..idx + 2]);
+            }
+        }
+        if let Some(rest) = t.strip_prefix('[')
+            && let Some(idx) = rest.find(']')
+        {
+            let inner = rest[..idx].trim();
+            if !inner.is_empty() && inner.chars().all(|c| c.is_ascii_digit() || c == '+') {
+                return Some(&t[..idx + 2]);
+            }
+        }
+        for marker in ["* ", "• ", "● ", "🔴 "] {
+            if t.starts_with(marker) {
+                return Some(marker.trim());
+            }
+        }
+        None
+    }
+
+    if let Some(new_badge) = leading_badge(new_t) {
+        return leading_badge(old_t) != Some(new_badge);
+    }
+
+    let old_lower = old_t.to_ascii_lowercase();
+    let new_lower = new_t.to_ascii_lowercase();
+    const ALERT_PHRASES: [&str; 5] = [
+        "new message",
+        "sent you a message",
+        "unread",
+        "incoming call",
+        "missed call",
+    ];
+    ALERT_PHRASES
+        .iter()
+        .any(|phrase| new_lower.contains(phrase) && !old_lower.contains(phrase))
+}
+
 /// Computes whether an edge indicator pill should currently be visible, honoring `auto_hide_pill`
-/// and revealing automatically when a stashed window requests attention.
+/// and revealing automatically when an animation or attention alert is active.
 pub fn should_pill_be_visible(
     style: EdgePillStyle,
     auto_hide_pill: bool,
@@ -1449,11 +1529,14 @@ pub fn should_pill_be_visible(
     if is_animating {
         return true;
     }
-    if style == EdgePillStyle::Hidden || slot_count == 0 {
+    if slot_count == 0 {
         return false;
     }
     if has_attention {
-        return true;
+        return style != EdgePillStyle::Hidden;
+    }
+    if style == EdgePillStyle::Hidden {
+        return false;
     }
     !auto_hide_pill || is_open
 }

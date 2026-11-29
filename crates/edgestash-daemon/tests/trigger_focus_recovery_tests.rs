@@ -1260,9 +1260,9 @@ fn drag_drop_tri_zone_band_detection_and_settings_tests() {
     // 4. Config defaults and clamping
     let mut cfg = EdgeStashConfig::default();
     assert!(cfg.enable_drag_drop_zones);
-    assert_eq!(cfg.drag_drop_zone_px, 80);
-    assert_eq!(cfg.drag_corner_zone_px, 96);
-    assert_eq!(cfg.drag_drop_dwell_ms, 200);
+    assert_eq!(cfg.drag_drop_zone_px, 140);
+    assert_eq!(cfg.drag_corner_zone_px, 140);
+    assert_eq!(cfg.drag_drop_dwell_ms, 0);
 
     cfg.drag_drop_zone_px = 10;
     cfg.drag_corner_zone_px = 500;
@@ -1278,7 +1278,7 @@ fn drag_drop_top_default_disabled_hotkey_toggle_and_inset_snap_guard() {
     let m = mon();
     let monitors = vec![m.clone()];
 
-    // 1. Config defaults: top is disabled by default to avoid titlebar & Win11 snap conflicts!
+    // 1. Config defaults: top and bottom are disabled by default per user's default preset
     let mut cfg = EdgeStashConfig::default();
     assert!(cfg.drag_drop_left);
     assert!(cfg.drag_drop_right);
@@ -1286,15 +1286,15 @@ fn drag_drop_top_default_disabled_hotkey_toggle_and_inset_snap_guard() {
         !cfg.drag_drop_top,
         "Top edge drop zones must be disabled by default"
     );
-    assert!(cfg.drag_drop_bottom);
-    assert!(!cfg.drag_drop_require_modifier);
+    assert!(!cfg.drag_drop_bottom);
+    assert!(cfg.drag_drop_require_modifier);
     assert_eq!(cfg.drag_drop_modifier_key, DragDropModifierKey::Shift);
-    assert_eq!(cfg.drag_drop_inset_px, 48);
+    assert_eq!(cfg.drag_drop_inset_px, 100);
 
     assert!(cfg.is_drag_drop_edge_enabled(ScreenEdge::Left));
     assert!(cfg.is_drag_drop_edge_enabled(ScreenEdge::Right));
     assert!(!cfg.is_drag_drop_edge_enabled(ScreenEdge::Top));
-    assert!(cfg.is_drag_drop_edge_enabled(ScreenEdge::Bottom));
+    assert!(!cfg.is_drag_drop_edge_enabled(ScreenEdge::Bottom));
 
     // 2. Top edge disabled ignores top edge dragging
     let top_cursor = (960, 30);
@@ -1414,4 +1414,108 @@ fn drag_drop_top_default_disabled_hotkey_toggle_and_inset_snap_guard() {
         near_top_disabled, None,
         "Disabled top edge must never be picked by proximity detection"
     );
+}
+
+#[test]
+fn drop_toast_animator_and_hidden_pill_visibility_and_badge_title_detection() {
+    use edgestash_daemon::animator::{DropEventKind, DropToastPhase, DropToastState};
+    use edgestash_daemon::renderer::d2d::drop_toast_capsule_rect;
+    use edgestash_daemon::trigger::{drop_toast_host_rect, is_attention_title_change};
+
+    // 1. DropToastState lifecycle: Emerge -> Showcase (with hover hold) -> Retract -> None
+    let mut toast = DropToastState::new(DropEventKind::Attention, 1000);
+    let f_start = toast.sample(1000, false).expect("start frame");
+    assert_eq!(f_start.phase, DropToastPhase::Emerging);
+    assert!((f_start.emerge - 0.0).abs() < 0.01);
+
+    let f_mid_emerge = toast.sample(1140, false).expect("mid emerge");
+    assert_eq!(f_mid_emerge.phase, DropToastPhase::Emerging);
+    assert!(f_mid_emerge.emerge > 0.3 && f_mid_emerge.emerge <= 1.06);
+
+    let f_showcase = toast.sample(1500, false).expect("showcase frame");
+    assert_eq!(f_showcase.phase, DropToastPhase::Showcase);
+    assert!((f_showcase.emerge - 1.0).abs() < 0.01);
+    assert!((f_showcase.opacity - 1.0).abs() < 0.01);
+
+    // Hovering past showcase end keeps toast visible
+    let f_hovered = toast.sample(4500, true).expect("hovered holds toast open");
+    assert_eq!(f_hovered.phase, DropToastPhase::Showcase);
+
+    // Unhovering triggers smooth retraction -> finishes to None
+    let _ = toast.sample(4600, false).expect("starts retract");
+    let f_retract = toast.sample(4750, false).expect("retracting");
+    assert_eq!(f_retract.phase, DropToastPhase::Retracting);
+    assert!(f_retract.emerge < 1.0);
+    assert!(
+        toast.sample(5100, false).is_none(),
+        "toast must vanish cleanly after retract"
+    );
+
+    // WindowClosed toast also emerges, showcases, and retracts smoothly
+    let mut close_toast = DropToastState::new(DropEventKind::WindowClosed, 2000);
+    assert_eq!(
+        close_toast.sample(2500, false).unwrap().kind,
+        DropEventKind::WindowClosed
+    );
+    assert!(close_toast.sample(4200, false).is_none());
+
+    // 2. Hidden pill style stays hidden at rest, yet reveals during active drop animation
+    assert!(!should_pill_be_visible(
+        EdgePillStyle::Hidden,
+        true,
+        1,
+        false,
+        false,
+        true
+    ));
+    assert!(should_pill_be_visible(
+        EdgePillStyle::Hidden,
+        true,
+        1,
+        false,
+        true,
+        true
+    ));
+
+    // 3. Host and capsule rects anchor cleanly along all 4 monitor edges
+    let mon = MonitorInfo {
+        id: "MON-1".to_string(),
+        rect: Rect::new(0, 0, 1920, 1080),
+        work_rect: Rect::new(0, 0, 1920, 1032),
+        dpi: 96,
+        is_primary: true,
+    };
+    let right_host = drop_toast_host_rect(&mon, ScreenEdge::Right);
+    assert_eq!(right_host.right, 1920);
+    let cap_emerged = drop_toast_capsule_rect(
+        right_host.width() as f32,
+        right_host.height() as f32,
+        ScreenEdge::Right,
+        1.0,
+        96,
+    );
+    let cap_sliver = drop_toast_capsule_rect(
+        right_host.width() as f32,
+        right_host.height() as f32,
+        ScreenEdge::Right,
+        0.0,
+        96,
+    );
+    assert_eq!(cap_emerged.right, right_host.width() as f32);
+    assert!(cap_emerged.right - cap_emerged.left > cap_sliver.right - cap_sliver.left + 80.0);
+
+    // 4. Unread badge title heuristic detects chat badges without false-triggering media songs
+    assert!(is_attention_title_change("Messenger", "(1) Messenger"));
+    assert!(is_attention_title_change("(1) Messenger", "(2) Messenger"));
+    assert!(is_attention_title_change("Slack", "* Slack | general"));
+    assert!(is_attention_title_change("Discord", "[3] Discord"));
+    assert!(is_attention_title_change(
+        "Teams",
+        "Teams - New message from Alice"
+    ));
+    assert!(!is_attention_title_change(
+        "Song A - YouTube",
+        "Song B - YouTube"
+    ));
+    assert!(!is_attention_title_change("(1) Messenger", "Messenger"));
 }

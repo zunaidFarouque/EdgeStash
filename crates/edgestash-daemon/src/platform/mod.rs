@@ -152,6 +152,13 @@ pub trait WindowSystem {
     }
     fn force_restore_foreground_window(&self, target: WindowHandle);
     fn set_foreground_window(&self, target: WindowHandle);
+    fn yield_foreground_from_stashed(&self, _stashed_hwnd: WindowHandle) {}
+    fn get_window_title(&self, _hwnd: WindowHandle) -> Option<String> {
+        None
+    }
+    fn is_window_flashing_caption(&self, _hwnd: WindowHandle) -> bool {
+        false
+    }
 
     fn prepare_window_for_stash(
         &self,
@@ -256,6 +263,13 @@ pub enum PillOverlayEvent {
         edge: ScreenEdge,
         closed_hwnd: WindowHandle,
         closed_title: String,
+    },
+    TriggerAttentionDrop {
+        monitor_id: String,
+        edge: ScreenEdge,
+        target_hwnd: WindowHandle,
+        title: String,
+        attention_count: u32,
     },
     ShowDragPreview {
         monitor_id: String,

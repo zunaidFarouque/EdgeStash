@@ -31,6 +31,188 @@ pub fn ease_out_cubic(t: f32) -> f32 {
     1.0 - (1.0 - t.clamp(0.0, 1.0)).powi(3)
 }
 
+/// Cubic ease-in curve (`t^3`) used for smooth edge-retraction motion.
+#[inline]
+pub fn ease_in_cubic(t: f32) -> f32 {
+    t.clamp(0.0, 1.0).powi(3)
+}
+
+/// Gentle overshoot spring ease-out curve used when a notification droplet emerges from the edge.
+#[inline]
+pub fn ease_out_back(t: f32) -> f32 {
+    let x = t.clamp(0.0, 1.0);
+    let c1 = 1.25_f32;
+    let c3 = c1 + 1.0;
+    1.0 + c3 * (x - 1.0).powi(3) + c1 * (x - 1.0).powi(2)
+}
+
+/// Event kind represented by the liquid-drop edge notification pill.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DropEventKind {
+    Attention,
+    WindowClosed,
+}
+
+/// Current lifecycle phase of a liquid-drop edge toast.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DropToastPhase {
+    Emerging,
+    Showcase,
+    Retracting,
+}
+
+/// Interpolated visual frame sampled from [`DropToastState`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct DropToastFrame {
+    pub kind: DropEventKind,
+    pub phase: DropToastPhase,
+    /// `0.0` at screen edge -> `1.0` settled (brief spring overshoot up to ~1.05).
+    pub emerge: f32,
+    pub opacity: f32,
+    /// Smooth `0.0..=1.0` sinusoidal breathing pulse during showcase.
+    pub pulse: f32,
+    /// Periodic `0.0..=1.0` specular sheen sweep across the droplet capsule.
+    pub shimmer: f32,
+    /// `0.0..=1.0` icon shrink/dissolve progress for `WindowClosed` showcase.
+    pub close_fade: f32,
+}
+
+/// Stateful 3-phase animation controller (`Emerge -> Showcase -> Retract`) for the liquid-drop pill.
+#[derive(Debug, Clone)]
+pub struct DropToastState {
+    pub kind: DropEventKind,
+    started_at_ms: u64,
+    emerge_ms: u64,
+    hold_ms: u64,
+    retract_ms: u64,
+    was_hovered: bool,
+}
+
+impl DropToastState {
+    pub const ATTENTION_EMERGE_MS: u64 = 280;
+    pub const ATTENTION_HOLD_MS: u64 = 2400;
+    pub const ATTENTION_RETRACT_MS: u64 = 320;
+
+    pub const CLOSE_EMERGE_MS: u64 = 240;
+    pub const CLOSE_HOLD_MS: u64 = 1050;
+    pub const CLOSE_RETRACT_MS: u64 = 280;
+
+    /// Creates a new drop toast animation starting at `started_at_ms`.
+    pub fn new(kind: DropEventKind, started_at_ms: u64) -> Self {
+        let (emerge_ms, hold_ms, retract_ms) = match kind {
+            DropEventKind::Attention => (
+                Self::ATTENTION_EMERGE_MS,
+                Self::ATTENTION_HOLD_MS,
+                Self::ATTENTION_RETRACT_MS,
+            ),
+            DropEventKind::WindowClosed => (
+                Self::CLOSE_EMERGE_MS,
+                Self::CLOSE_HOLD_MS,
+                Self::CLOSE_RETRACT_MS,
+            ),
+        };
+        Self {
+            kind,
+            started_at_ms,
+            emerge_ms,
+            hold_ms,
+            retract_ms,
+            was_hovered: false,
+        }
+    }
+
+    /// Re-triggers the toast smoothly without resetting emergence from zero if already showcased.
+    pub fn retrigger(&mut self, kind: DropEventKind, now_ms: u64) {
+        let (emerge_ms, hold_ms, retract_ms) = match kind {
+            DropEventKind::Attention => (
+                Self::ATTENTION_EMERGE_MS,
+                Self::ATTENTION_HOLD_MS,
+                Self::ATTENTION_RETRACT_MS,
+            ),
+            DropEventKind::WindowClosed => (
+                Self::CLOSE_EMERGE_MS,
+                Self::CLOSE_HOLD_MS,
+                Self::CLOSE_RETRACT_MS,
+            ),
+        };
+        self.kind = kind;
+        self.emerge_ms = emerge_ms;
+        self.hold_ms = hold_ms;
+        self.retract_ms = retract_ms;
+        // If already visible past emergence, stay in showcase instead of blinking back to 0
+        let elapsed = now_ms.saturating_sub(self.started_at_ms);
+        if elapsed >= emerge_ms && elapsed < emerge_ms + hold_ms + retract_ms {
+            self.started_at_ms = now_ms.saturating_sub(emerge_ms);
+        } else {
+            self.started_at_ms = now_ms;
+        }
+    }
+
+    /// Advances or holds the toast state and computes the current visual frame.
+    /// Returns `None` once the retraction phase has completed.
+    pub fn sample(&mut self, now_ms: u64, hovered: bool) -> Option<DropToastFrame> {
+        // Keep the capsule open cleanly while cursor hovers over it
+        let showcase_end = self.emerge_ms + self.hold_ms;
+        if hovered {
+            self.was_hovered = true;
+            let elapsed = now_ms.saturating_sub(self.started_at_ms);
+            if elapsed >= showcase_end {
+                self.started_at_ms = now_ms.saturating_sub(showcase_end.saturating_sub(150));
+            }
+        } else if self.was_hovered {
+            self.was_hovered = false;
+            // Begin retracting gracefully when pointer leaves
+            self.started_at_ms = now_ms.saturating_sub(showcase_end);
+        }
+
+        let elapsed = now_ms.saturating_sub(self.started_at_ms);
+        let total = showcase_end + self.retract_ms;
+        if elapsed >= total {
+            return None;
+        }
+
+        let pulse = ((elapsed as f32 / 260.0).sin() * 0.5 + 0.5).clamp(0.0, 1.0);
+        let shimmer = ((elapsed % 1200) as f32 / 1200.0).clamp(0.0, 1.0);
+
+        if elapsed < self.emerge_ms {
+            let t = elapsed as f32 / self.emerge_ms.max(1) as f32;
+            let emerge = ease_out_back(t).clamp(0.0, 1.06);
+            Some(DropToastFrame {
+                kind: self.kind,
+                phase: DropToastPhase::Emerging,
+                emerge,
+                opacity: ease_out_cubic(t),
+                pulse,
+                shimmer,
+                close_fade: 0.0,
+            })
+        } else if elapsed < showcase_end {
+            let hold_t = (elapsed - self.emerge_ms) as f32 / self.hold_ms.max(1) as f32;
+            Some(DropToastFrame {
+                kind: self.kind,
+                phase: DropToastPhase::Showcase,
+                emerge: 1.0,
+                opacity: 1.0,
+                pulse,
+                shimmer,
+                close_fade: ease_out_cubic(hold_t),
+            })
+        } else {
+            let t = (elapsed - showcase_end) as f32 / self.retract_ms.max(1) as f32;
+            let inv = 1.0 - ease_in_cubic(t);
+            Some(DropToastFrame {
+                kind: self.kind,
+                phase: DropToastPhase::Retracting,
+                emerge: inv.clamp(0.0, 1.0),
+                opacity: inv.clamp(0.0, 1.0),
+                pulse,
+                shimmer,
+                close_fade: 1.0,
+            })
+        }
+    }
+}
+
 /// Computes a single window pose for normalized progress `raw_t` in `[0.0, 1.0]`.
 pub fn compute_animation_frame(
     start_x: i32,

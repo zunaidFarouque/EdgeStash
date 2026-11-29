@@ -3,13 +3,14 @@ use std::mem::size_of;
 use edgestash_ipc::types::{ChurnZoneId, DockMode, EdgePillStyle, ScreenEdge};
 use windows::Win32::Foundation::{CloseHandle, HWND, RECT};
 use windows::Win32::Graphics::Direct2D::Common::{
-    D2D_POINT_2F, D2D_RECT_F, D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_COLOR_F,
+    D2D_POINT_2F, D2D_RECT_F, D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_BEZIER_SEGMENT, D2D1_COLOR_F,
     D2D1_FIGURE_BEGIN_FILLED, D2D1_FIGURE_END_CLOSED, D2D1_PIXEL_FORMAT,
 };
 use windows::Win32::Graphics::Direct2D::{
     D2D1_BITMAP_OPTIONS_CANNOT_DRAW, D2D1_BITMAP_OPTIONS_TARGET, D2D1_BITMAP_PROPERTIES1,
     D2D1_DEVICE_CONTEXT_OPTIONS_NONE, D2D1_DRAW_TEXT_OPTIONS_CLIP, D2D1_ELLIPSE, D2D1_ROUNDED_RECT,
-    D2D1CreateDevice, ID2D1Bitmap1, ID2D1Device, ID2D1DeviceContext, ID2D1SolidColorBrush,
+    D2D1CreateDevice, ID2D1Bitmap1, ID2D1Device, ID2D1DeviceContext, ID2D1PathGeometry,
+    ID2D1SolidColorBrush,
 };
 use windows::Win32::Graphics::Direct3D::{D3D_DRIVER_TYPE_HARDWARE, D3D_DRIVER_TYPE_WARP};
 use windows::Win32::Graphics::Direct3D11::{
@@ -21,8 +22,9 @@ use windows::Win32::Graphics::DirectComposition::{
 use windows::Win32::Graphics::DirectWrite::{
     DWRITE_FACTORY_TYPE_SHARED, DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE_NORMAL,
     DWRITE_FONT_WEIGHT_BOLD, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_MEASURING_MODE_NATURAL,
-    DWRITE_PARAGRAPH_ALIGNMENT_CENTER, DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_TEXT_ALIGNMENT_LEADING,
-    DWRITE_TRIMMING, DWRITE_TRIMMING_GRANULARITY_CHARACTER, DWRITE_WORD_WRAPPING_NO_WRAP,
+    DWRITE_PARAGRAPH_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_NEAR,
+    DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_TRIMMING,
+    DWRITE_TRIMMING_GRANULARITY_CHARACTER, DWRITE_WORD_WRAPPING_NO_WRAP, DWRITE_WORD_WRAPPING_WRAP,
     DWriteCreateFactory, IDWriteFactory, IDWriteTextFormat,
 };
 use windows::Win32::Graphics::Dxgi::Common::{
@@ -47,6 +49,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 use windows::core::{Interface, PCWSTR, Result, w};
 
+use crate::animator::{DropEventKind, DropToastFrame};
 use crate::geometry::{HeaderButtonKind, header_button_rects};
 
 /// Tests whether a Direct2D / DXGI error represents GPU device removal or target recreation necessity.
@@ -71,6 +74,232 @@ pub struct IconPixels {
 pub struct CloseAnimFrame<'a> {
     pub progress: f32,
     pub icon: Option<&'a IconPixels>,
+}
+
+/// Visual state rendered inside a liquid-drop edge notification/close toast pill.
+#[derive(Debug, Clone)]
+pub struct DropToastVisual<'a> {
+    pub edge: ScreenEdge,
+    pub frame: DropToastFrame,
+    pub icon: Option<&'a IconPixels>,
+    pub title: &'a str,
+    pub attention_count: u32,
+    pub dpi: u32,
+}
+
+/// Computes the exact capsule rectangle in local surface coordinates for a liquid-drop toast
+/// at normalized spring factor `emerge` (`0.0` flush edge sliver -> `1.0` floating capsule).
+/// Computes the hit-test and content bounding rectangle in local surface coordinates for an
+/// edge-attached liquid-drop toast at normalized spring factor `emerge` (`0.0` flush -> `1.0` emerged).
+pub fn drop_toast_capsule_rect(
+    host_w: f32,
+    host_h: f32,
+    edge: ScreenEdge,
+    emerge: f32,
+    dpi: u32,
+) -> D2D_RECT_F {
+    let s = (dpi.max(96) as f32 / 96.0).max(1.0);
+    let wf = host_w.max(24.0);
+    let hf = host_h.max(24.0);
+    let e = emerge.clamp(0.0, 1.06);
+
+    if edge.is_vertical_edge() {
+        let shoulder = (26.0 * s).min(hf * 0.22);
+        let full_depth = (wf - 10.0 * s).max(60.0 * s);
+        let depth = (4.0 * s + (full_depth - 4.0 * s) * e).clamp(4.0 * s, wf - 4.0 * s);
+        let top = shoulder * 0.85;
+        let bottom = (hf - shoulder * 0.85).max(top + 24.0 * s);
+        match edge {
+            ScreenEdge::Left => D2D_RECT_F {
+                left: 0.0,
+                top,
+                right: depth,
+                bottom,
+            },
+            ScreenEdge::Right => D2D_RECT_F {
+                left: (wf - depth).max(0.0),
+                top,
+                right: wf,
+                bottom,
+            },
+            _ => unreachable!(),
+        }
+    } else {
+        let shoulder = (28.0 * s).min(wf * 0.2);
+        let full_depth = (hf - 10.0 * s).max(40.0 * s);
+        let depth = (4.0 * s + (full_depth - 4.0 * s) * e).clamp(4.0 * s, hf - 4.0 * s);
+        let left = shoulder * 0.85;
+        let right = (wf - shoulder * 0.85).max(left + 40.0 * s);
+        match edge {
+            ScreenEdge::Top => D2D_RECT_F {
+                left,
+                top: 0.0,
+                right,
+                bottom: depth,
+            },
+            ScreenEdge::Bottom => D2D_RECT_F {
+                left,
+                top: (hf - depth).max(0.0),
+                right,
+                bottom: hf,
+            },
+            _ => unreachable!(),
+        }
+    }
+}
+
+/// Builds a smooth Mac-style liquid-drop `ID2D1PathGeometry` fused flush to `edge`
+/// with symmetric concave screen-edge fillets and continuous squircle outer corners.
+fn build_liquid_drop_path(
+    factory: &windows::Win32::Graphics::Direct2D::ID2D1Factory,
+    wf: f32,
+    hf: f32,
+    edge: ScreenEdge,
+    emerge: f32,
+    dpi: u32,
+) -> Result<ID2D1PathGeometry> {
+    let s = (dpi.max(96) as f32 / 96.0).max(1.0);
+    let e = emerge.clamp(0.0, 1.06);
+    let path = unsafe { factory.CreatePathGeometry()? };
+    let sink = unsafe { path.Open()? };
+
+    let bez = |p1: (f32, f32), p2: (f32, f32), p3: (f32, f32)| D2D1_BEZIER_SEGMENT {
+        point1: D2D_POINT_2F { x: p1.0, y: p1.1 },
+        point2: D2D_POINT_2F { x: p2.0, y: p2.1 },
+        point3: D2D_POINT_2F { x: p3.0, y: p3.1 },
+    };
+
+    unsafe {
+        if edge.is_vertical_edge() {
+            let f_y = (24.0 * s).min(hf * 0.18);
+            let y_top = 2.0 * s;
+            let y_bot = (hf - 2.0 * s).max(y_top + f_y * 2.0 + 16.0 * s);
+            let y_btop = y_top + f_y;
+            let y_bbot = (y_bot - f_y).max(y_btop + 16.0 * s);
+
+            let full_depth = (wf - 6.0 * s).max(60.0 * s);
+            let depth = (4.0 * s + (full_depth - 4.0 * s) * e).clamp(4.0 * s, wf);
+            let r = (28.0 * s).min(depth * 0.55).min((y_bbot - y_btop) * 0.45);
+            let f_x = (22.0 * s).min((depth - r).max(0.0));
+
+            let (x_edge, x_outer, dir) = match edge {
+                ScreenEdge::Left => (0.0_f32, depth, 1.0_f32),
+                ScreenEdge::Right => (wf, (wf - depth).max(0.0), -1.0_f32),
+                _ => unreachable!(),
+            };
+            let x_f = x_edge + dir * f_x;
+            let x_r = x_outer - dir * r;
+
+            sink.BeginFigure(
+                D2D_POINT_2F {
+                    x: x_edge,
+                    y: y_top,
+                },
+                D2D1_FIGURE_BEGIN_FILLED,
+            );
+            // Top concave fillet out of screen edge
+            sink.AddBezier(&bez(
+                (x_edge, y_top + f_y * 0.58),
+                (x_edge + dir * f_x * 0.42, y_btop),
+                (x_f, y_btop),
+            ));
+            if (x_r - x_f).abs() > 0.2 {
+                sink.AddLine(D2D_POINT_2F { x: x_r, y: y_btop });
+            }
+            // Outer top squircle corner
+            sink.AddBezier(&bez(
+                (x_r + dir * r * 0.60, y_btop),
+                (x_outer, y_btop + r * 0.40),
+                (x_outer, y_btop + r),
+            ));
+            // Outer straight side
+            sink.AddLine(D2D_POINT_2F {
+                x: x_outer,
+                y: y_bbot - r,
+            });
+            // Outer bottom squircle corner
+            sink.AddBezier(&bez(
+                (x_outer, y_bbot - r * 0.40),
+                (x_r + dir * r * 0.60, y_bbot),
+                (x_r, y_bbot),
+            ));
+            if (x_r - x_f).abs() > 0.2 {
+                sink.AddLine(D2D_POINT_2F { x: x_f, y: y_bbot });
+            }
+            // Bottom concave fillet back into screen edge
+            sink.AddBezier(&bez(
+                (x_edge + dir * f_x * 0.42, y_bbot),
+                (x_edge, y_bot - f_y * 0.58),
+                (x_edge, y_bot),
+            ));
+        } else {
+            let f_x = (24.0 * s).min(wf * 0.18);
+            let x_left = 2.0 * s;
+            let x_right = (wf - 2.0 * s).max(x_left + f_x * 2.0 + 20.0 * s);
+            let x_bleft = x_left + f_x;
+            let x_bright = (x_right - f_x).max(x_bleft + 20.0 * s);
+
+            let full_depth = (hf - 6.0 * s).max(40.0 * s);
+            let depth = (4.0 * s + (full_depth - 4.0 * s) * e).clamp(4.0 * s, hf);
+            let r = (24.0 * s)
+                .min(depth * 0.55)
+                .min((x_bright - x_bleft) * 0.42);
+            let f_y = (20.0 * s).min((depth - r).max(0.0));
+
+            let (y_edge, y_outer, dir) = match edge {
+                ScreenEdge::Top => (0.0_f32, depth, 1.0_f32),
+                ScreenEdge::Bottom => (hf, (hf - depth).max(0.0), -1.0_f32),
+                _ => unreachable!(),
+            };
+            let y_f = y_edge + dir * f_y;
+            let y_r = y_outer - dir * r;
+
+            sink.BeginFigure(
+                D2D_POINT_2F {
+                    x: x_left,
+                    y: y_edge,
+                },
+                D2D1_FIGURE_BEGIN_FILLED,
+            );
+            sink.AddBezier(&bez(
+                (x_left + f_x * 0.58, y_edge),
+                (x_bleft, y_edge + dir * f_y * 0.42),
+                (x_bleft, y_f),
+            ));
+            if (y_r - y_f).abs() > 0.2 {
+                sink.AddLine(D2D_POINT_2F { x: x_bleft, y: y_r });
+            }
+            sink.AddBezier(&bez(
+                (x_bleft, y_r + dir * r * 0.60),
+                (x_bleft + r * 0.40, y_outer),
+                (x_bleft + r, y_outer),
+            ));
+            sink.AddLine(D2D_POINT_2F {
+                x: x_bright - r,
+                y: y_outer,
+            });
+            sink.AddBezier(&bez(
+                (x_bright - r * 0.40, y_outer),
+                (x_bright, y_r + dir * r * 0.60),
+                (x_bright, y_r),
+            ));
+            if (y_r - y_f).abs() > 0.2 {
+                sink.AddLine(D2D_POINT_2F {
+                    x: x_bright,
+                    y: y_f,
+                });
+            }
+            sink.AddBezier(&bez(
+                (x_bright, y_edge + dir * f_y * 0.42),
+                (x_right - f_x * 0.58, y_edge),
+                (x_right, y_edge),
+            ));
+        }
+        sink.EndFigure(D2D1_FIGURE_END_CLOSED);
+        sink.Close()?;
+    }
+
+    Ok(path)
 }
 
 /// Per-slot visual data rendered inside an `AppIconsStack` edge pill.
@@ -359,6 +588,50 @@ impl D2DWindowSurface {
         Some(fmt)
     }
 
+    fn create_wrapped_text_format(
+        &self,
+        font_size: f32,
+        bold: bool,
+        centered: bool,
+    ) -> Option<IDWriteTextFormat> {
+        let factory = self.dwrite_factory.as_ref()?;
+        let weight = if bold {
+            DWRITE_FONT_WEIGHT_BOLD
+        } else {
+            DWRITE_FONT_WEIGHT_SEMI_BOLD
+        };
+        let fmt = unsafe {
+            factory
+                .CreateTextFormat(
+                    w!("Segoe UI"),
+                    None,
+                    weight,
+                    DWRITE_FONT_STYLE_NORMAL,
+                    DWRITE_FONT_STRETCH_NORMAL,
+                    font_size,
+                    w!(""),
+                )
+                .ok()?
+        };
+        unsafe {
+            let _ = fmt.SetTextAlignment(if centered {
+                DWRITE_TEXT_ALIGNMENT_CENTER
+            } else {
+                DWRITE_TEXT_ALIGNMENT_LEADING
+            });
+            let _ = fmt.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_NEAR);
+            let _ = fmt.SetWordWrapping(DWRITE_WORD_WRAPPING_WRAP);
+            let trimming = DWRITE_TRIMMING {
+                granularity: DWRITE_TRIMMING_GRANULARITY_CHARACTER,
+                delimiter: 0,
+                delimiterCount: 0,
+            };
+            let sign = factory.CreateEllipsisTrimmingSign(&fmt).ok();
+            let _ = fmt.SetTrimming(&trimming, sign.as_ref());
+        }
+        Some(fmt)
+    }
+
     fn draw_text_utf8(
         &self,
         text: &str,
@@ -558,6 +831,19 @@ impl D2DWindowSurface {
                     let badge_text_brush = self.create_brush(0.08, 0.10, 0.14, 1.0)?;
                     self.draw_text_utf8(&count_str, badge_rect, &badge_fmt, &badge_text_brush);
                 }
+            } else {
+                let dot_r = 3.5;
+                let dot_ellipse = D2D1_ELLIPSE {
+                    point: D2D_POINT_2F {
+                        x: (wf - dot_r - 2.5).max(dot_r),
+                        y: dot_r + 2.5,
+                    },
+                    radiusX: dot_r,
+                    radiusY: dot_r,
+                };
+                unsafe {
+                    self.d2d_context.FillEllipse(&dot_ellipse, &amber_dot_brush);
+                }
             }
         } else if slot_count > 0 && style == EdgePillStyle::AppIconsStack {
             let count = slot_count.min(8);
@@ -716,6 +1002,262 @@ impl D2DWindowSurface {
                 };
                 unsafe {
                     self.d2d_context.FillEllipse(&ellipse, brush);
+                }
+            }
+        }
+
+        self.end_and_commit()
+    }
+
+    /// Renders a pure-black, borderless Mac-style liquid-drop notification or close animation
+    /// fused flush to the screen edge with smooth concave fillets and squircle corners.
+    pub fn render_pill_drop_toast(
+        &mut self,
+        width: u32,
+        height: u32,
+        toast: &DropToastVisual<'_>,
+    ) -> Result<()> {
+        let _target = self.begin_target(width, height)?;
+        let wf = width.max(1) as f32;
+        let hf = height.max(1) as f32;
+        let s = (toast.dpi.max(96) as f32 / 96.0).max(1.0);
+        let alpha = toast.frame.opacity.clamp(0.0, 1.0);
+        if alpha <= 0.01 {
+            return self.end_and_commit();
+        }
+
+        let factory = unsafe { self.d2d_context.GetFactory()? };
+        let cap = drop_toast_capsule_rect(wf, hf, toast.edge, toast.frame.emerge, toast.dpi);
+        let cap_w = (cap.right - cap.left).max(1.0);
+        let cap_h = (cap.bottom - cap.top).max(1.0);
+
+        let pulse = toast.frame.pulse;
+        let black_bg = self.create_brush(0.0, 0.0, 0.0, alpha)?;
+        let icon_well_bg = self.create_brush(1.0, 1.0, 1.0, alpha * 0.09)?;
+
+        // Pure-black borderless liquid-drop notch
+        let drop_fill_path =
+            build_liquid_drop_path(&factory, wf, hf, toast.edge, toast.frame.emerge, toast.dpi)?;
+        unsafe {
+            self.d2d_context
+                .FillGeometry(&drop_fill_path, &black_bg, None);
+        }
+
+        let is_vertical = matches!(toast.edge, ScreenEdge::Left | ScreenEdge::Right);
+        let display_title = if toast.title.trim().is_empty() {
+            "Stashed Window"
+        } else {
+            toast.title.trim()
+        };
+
+        let icon_scale = match toast.frame.kind {
+            DropEventKind::Attention => 1.0 + 0.06 * pulse,
+            DropEventKind::WindowClosed => (1.0 - 0.35 * toast.frame.close_fade).max(0.45),
+        };
+        let icon_alpha = match toast.frame.kind {
+            DropEventKind::Attention => alpha,
+            DropEventKind::WindowClosed => alpha * (1.0 - 0.75 * toast.frame.close_fade),
+        };
+
+        if is_vertical {
+            if cap_w >= 46.0 * s && cap_h >= 60.0 * s {
+                let icon_cx = (cap.left + cap.right) * 0.5;
+                let icon_cy = cap.top + 30.0 * s;
+                let well_r = 16.5 * s;
+                let well = D2D1_ELLIPSE {
+                    point: D2D_POINT_2F {
+                        x: icon_cx,
+                        y: icon_cy,
+                    },
+                    radiusX: well_r,
+                    radiusY: well_r,
+                };
+                unsafe {
+                    self.d2d_context.FillEllipse(&well, &icon_well_bg);
+                }
+
+                let half = (11.0 * s) * icon_scale;
+                let dest = D2D_RECT_F {
+                    left: icon_cx - half,
+                    top: icon_cy - half,
+                    right: icon_cx + half,
+                    bottom: icon_cy + half,
+                };
+                if let Some(icon) = toast.icon
+                    && let Some(bmp) = self.create_bitmap_from_icon(icon)
+                {
+                    unsafe {
+                        self.d2d_context.DrawBitmap(
+                            &bmp,
+                            Some(&dest),
+                            icon_alpha,
+                            windows::Win32::Graphics::Direct2D::D2D1_INTERPOLATION_MODE_LINEAR,
+                            None,
+                            None,
+                        );
+                    }
+                } else if let Some(fmt) = self.create_text_format(12.0 * s, true, true) {
+                    let initial = display_title
+                        .chars()
+                        .find(|c| c.is_alphanumeric())
+                        .map(|c| c.to_ascii_uppercase().to_string())
+                        .unwrap_or_else(|| "!".to_string());
+                    let init_brush = self.create_brush(1.0, 1.0, 1.0, icon_alpha)?;
+                    self.draw_text_utf8(&initial, dest, &fmt, &init_brush);
+                }
+
+                if toast.frame.kind == DropEventKind::WindowClosed && toast.frame.close_fade > 0.12
+                {
+                    let x_alpha = alpha * toast.frame.close_fade.clamp(0.0, 1.0);
+                    let x_brush = self.create_brush(1.0, 0.48, 0.54, x_alpha)?;
+                    let arm = 5.0 * s;
+                    unsafe {
+                        self.d2d_context.DrawLine(
+                            D2D_POINT_2F {
+                                x: icon_cx - arm,
+                                y: icon_cy - arm,
+                            },
+                            D2D_POINT_2F {
+                                x: icon_cx + arm,
+                                y: icon_cy + arm,
+                            },
+                            &x_brush,
+                            1.8 * s,
+                            None,
+                        );
+                        self.d2d_context.DrawLine(
+                            D2D_POINT_2F {
+                                x: icon_cx + arm,
+                                y: icon_cy - arm,
+                            },
+                            D2D_POINT_2F {
+                                x: icon_cx - arm,
+                                y: icon_cy + arm,
+                            },
+                            &x_brush,
+                            1.8 * s,
+                            None,
+                        );
+                    }
+                }
+            }
+
+            let content_alpha = (((cap_w - 54.0 * s) / (44.0 * s)).clamp(0.0, 1.0)) * alpha;
+            if content_alpha > 0.03 {
+                let text_left = cap.left + 12.0 * s;
+                let text_right = (cap.right - 12.0 * s).max(text_left + 12.0 * s);
+                let title_top = cap.top + 54.0 * s;
+                let title_bottom = (cap.bottom - 10.0 * s).max(title_top + 16.0 * s);
+                let title_brush = self.create_brush(0.96, 0.98, 1.0, content_alpha * 0.96)?;
+
+                if let Some(title_fmt) = self.create_wrapped_text_format(11.0 * s, true, true) {
+                    let title_rect = D2D_RECT_F {
+                        left: text_left,
+                        top: title_top,
+                        right: text_right,
+                        bottom: title_bottom,
+                    };
+                    self.draw_text_utf8(display_title, title_rect, &title_fmt, &title_brush);
+                }
+            }
+        } else {
+            if cap_w >= 44.0 * s && cap_h >= 34.0 * s {
+                let icon_cx = cap.left + 26.0 * s;
+                let icon_cy = (cap.top + cap.bottom) * 0.5;
+                let well_r = 14.5 * s;
+                let well = D2D1_ELLIPSE {
+                    point: D2D_POINT_2F {
+                        x: icon_cx,
+                        y: icon_cy,
+                    },
+                    radiusX: well_r,
+                    radiusY: well_r,
+                };
+                unsafe {
+                    self.d2d_context.FillEllipse(&well, &icon_well_bg);
+                }
+
+                let half = (10.0 * s) * icon_scale;
+                let dest = D2D_RECT_F {
+                    left: icon_cx - half,
+                    top: icon_cy - half,
+                    right: icon_cx + half,
+                    bottom: icon_cy + half,
+                };
+
+                if let Some(icon) = toast.icon
+                    && let Some(bmp) = self.create_bitmap_from_icon(icon)
+                {
+                    unsafe {
+                        self.d2d_context.DrawBitmap(
+                            &bmp,
+                            Some(&dest),
+                            icon_alpha,
+                            windows::Win32::Graphics::Direct2D::D2D1_INTERPOLATION_MODE_LINEAR,
+                            None,
+                            None,
+                        );
+                    }
+                } else if let Some(fmt) = self.create_text_format(11.0 * s, true, true) {
+                    let initial = display_title
+                        .chars()
+                        .find(|c| c.is_alphanumeric())
+                        .map(|c| c.to_ascii_uppercase().to_string())
+                        .unwrap_or_else(|| "!".to_string());
+                    let init_brush = self.create_brush(1.0, 1.0, 1.0, icon_alpha)?;
+                    self.draw_text_utf8(&initial, dest, &fmt, &init_brush);
+                }
+
+                if toast.frame.kind == DropEventKind::WindowClosed && toast.frame.close_fade > 0.12
+                {
+                    let x_alpha = alpha * toast.frame.close_fade.clamp(0.0, 1.0);
+                    let x_brush = self.create_brush(1.0, 0.48, 0.54, x_alpha)?;
+                    let arm = 4.6 * s;
+                    unsafe {
+                        self.d2d_context.DrawLine(
+                            D2D_POINT_2F {
+                                x: icon_cx - arm,
+                                y: icon_cy - arm,
+                            },
+                            D2D_POINT_2F {
+                                x: icon_cx + arm,
+                                y: icon_cy + arm,
+                            },
+                            &x_brush,
+                            1.8 * s,
+                            None,
+                        );
+                        self.d2d_context.DrawLine(
+                            D2D_POINT_2F {
+                                x: icon_cx + arm,
+                                y: icon_cy - arm,
+                            },
+                            D2D_POINT_2F {
+                                x: icon_cx - arm,
+                                y: icon_cy + arm,
+                            },
+                            &x_brush,
+                            1.8 * s,
+                            None,
+                        );
+                    }
+                }
+            }
+
+            let content_alpha = (((cap_h - 30.0 * s) / (28.0 * s)).clamp(0.0, 1.0)) * alpha;
+            if content_alpha > 0.03 {
+                let text_left = cap.left + 48.0 * s;
+                let text_right = (cap.right - 16.0 * s).max(text_left + 12.0 * s);
+                let title_brush = self.create_brush(0.96, 0.98, 1.0, content_alpha * 0.96)?;
+
+                if let Some(title_fmt) = self.create_wrapped_text_format(11.0 * s, true, false) {
+                    let title_rect = D2D_RECT_F {
+                        left: text_left,
+                        top: cap.top + 10.0 * s,
+                        right: text_right,
+                        bottom: (cap.bottom - 10.0 * s).max(cap.top + 24.0 * s),
+                    };
+                    self.draw_text_utf8(display_title, title_rect, &title_fmt, &title_brush);
                 }
             }
         }

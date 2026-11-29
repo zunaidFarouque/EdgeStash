@@ -220,7 +220,7 @@ fn daemon_shows_edge_pill_opens_on_pill_hover_and_exits_cleanly_on_non_ipc_shutd
     let cfg_path = dir.join("config.toml");
     std::fs::write(
         &cfg_path,
-        "gesture_mode = \"CornerSlide\"\nedge_dwell_ms = 0\nopen_duration_ms = 50\nclose_duration_ms = 50\nauto_focus_on_open = false\ndisable_in_fullscreen = false\nedge_pill_style = \"AppIconsStack\"\n",
+        "gesture_mode = \"CornerSlide\"\nedge_dwell_ms = 0\nopen_duration_ms = 50\nclose_duration_ms = 50\nauto_focus_on_open = false\ndisable_in_fullscreen = false\nedge_pill_style = \"AppIconsStack\"\nauto_hide_pill = false\n",
     )
     .unwrap();
 
@@ -350,7 +350,7 @@ fn daemon_shows_edge_pill_opens_on_pill_hover_and_exits_cleanly_on_non_ipc_shutd
 
     std::fs::write(
         dir.join("config.toml"),
-        "gesture_mode = \"EdgeHover\"\nedge_dwell_ms = 0\nopen_duration_ms = 50\nclose_duration_ms = 50\nauto_focus_on_open = false\ndisable_in_fullscreen = false\nedge_pill_style = \"AppIconsStack\"\n",
+        "gesture_mode = \"EdgeHover\"\nedge_dwell_ms = 0\nopen_duration_ms = 50\nclose_duration_ms = 50\nauto_focus_on_open = false\nhide_on_mouse_leave = false\ndisable_in_fullscreen = false\nedge_pill_style = \"AppIconsStack\"\nauto_hide_pill = false\n",
     )
     .unwrap();
     let reload_resp = client
@@ -431,8 +431,10 @@ fn daemon_area_aware_strip_wheel_header_pin_close_and_app_icons_click_e2e() {
             "auto_focus_on_open = false\n",
             "disable_in_fullscreen = false\n",
             "edge_pill_style = \"AppIconsStack\"\n",
+            "auto_hide_pill = false\n",
             "area_aware_edge_scroll = true\n",
             "area_aware_edge_scroll_mode = \"AlwaysOnTriggerLine\"\n",
+            "scroll_trigger_line_only_when_open = false\n",
         ),
     )
     .unwrap();
@@ -749,4 +751,139 @@ fn live_appbar_registration_and_removal_smoke_test() {
         320,
         false,
     );
+}
+
+#[test]
+fn daemon_survives_idle_pipe_timeout_shows_corner_preview_and_drop_toast_e2e() {
+    let _guard = e2e_test_lock().lock().unwrap_or_else(|e| e.into_inner());
+    let dir = std::env::temp_dir().join(format!("edgestash_idle_drop_e2e_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+
+    let cfg_path = dir.join("config.toml");
+    let cfg = EdgeStashConfig {
+        edge_pill_style: edgestash_ipc::types::EdgePillStyle::Hidden,
+        auto_hide_pill: true,
+        show_attention_pill: true,
+        ..Default::default()
+    };
+    cfg.save_to_at(&cfg_path).unwrap();
+
+    let pipe_name = format!(r"\\.\pipe\EdgeStashIdleDropE2E-{}", std::process::id());
+    let opts = DaemonLaunchOptions {
+        pipe_name: pipe_name.clone(),
+        config_path: cfg_path,
+        manifest_path: dir.join("active_stashes.json"),
+        single_instance_mutex: None,
+        enable_tray: false,
+        enable_hotkeys: false,
+        enable_win_events: false,
+        enable_edge_triggers: false,
+    };
+
+    let (ready_tx, ready_rx) = mpsc::channel();
+    let (done_tx, done_rx) = mpsc::channel();
+    let handle = thread::spawn(move || {
+        let res = run_daemon_with_options(opts, Some(ready_tx));
+        let _ = done_tx.send(res);
+    });
+
+    ready_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("daemon signaled ready");
+
+    // Wait past DEFAULT_PIPE_TIMEOUT_MS (3000ms) with zero IPC traffic:
+    // the IPC thread must survive idle accept timeouts!
+    thread::sleep(Duration::from_millis(3400));
+
+    let client = PipeClient::new(&pipe_name);
+    let preview_on = client
+        .send(&IpcRequest::PreviewChurnVisual {
+            enabled: true,
+            zone: Some(edgestash_ipc::types::ChurnZoneId::TopRightDown),
+            corner_zone_px: 8,
+            slide_distance_px: 67,
+            diagonal_angle_deg: 20,
+        })
+        .expect("IPC PreviewChurnVisual must succeed after >3s idle wait");
+    assert!(matches!(preview_on, IpcResponse::Ok { .. }));
+    thread::sleep(Duration::from_millis(80));
+
+    let msg_hwnd = find_own_windows_by_class("EdgeStashMessageWindow")[0];
+    let overlays_while_preview: Vec<HWND> = find_own_windows_by_class("EdgeStashD2DOverlay")
+        .into_iter()
+        .filter(|&h| unsafe {
+            GetWindowLongPtrW(h, GWLP_USERDATA) == msg_hwnd.0 as isize
+                && IsWindowVisible(h).as_bool()
+        })
+        .collect();
+    assert!(
+        !overlays_while_preview.is_empty(),
+        "Corner visualizer overlay window must appear and be visible when enabled"
+    );
+
+    let _ = client.send(&IpcRequest::PreviewChurnVisual {
+        enabled: false,
+        zone: None,
+        corner_zone_px: 8,
+        slide_distance_px: 67,
+        diagonal_angle_deg: 20,
+    });
+    thread::sleep(Duration::from_millis(60));
+
+    // Stash a real window with EdgePillStyle::Hidden -> pill is hidden initially,
+    // then surfaces as a wide liquid-drop toast when SimulateWindowAttention triggers!
+    let target_app = PumpingTestWindows::spawn(&["AlertTesterTarget"]);
+    let win = target_app.hwnds[0];
+    let stash_resp = client
+        .send(&IpcRequest::StashWindow {
+            hwnd: win,
+            edge: ScreenEdge::Right,
+            group_with_active: false,
+        })
+        .expect("stash window");
+    assert!(matches!(stash_resp, IpcResponse::Ok { .. }));
+
+    let visible_pills_before: Vec<HWND> = find_own_windows_by_class("EdgeStashD2DOverlay")
+        .into_iter()
+        .filter(|&h| unsafe {
+            GetWindowLongPtrW(h, GWLP_USERDATA) == msg_hwnd.0 as isize
+                && IsWindowVisible(h).as_bool()
+        })
+        .collect();
+    assert!(
+        visible_pills_before.is_empty(),
+        "EdgePillStyle::Hidden must stay hidden at rest"
+    );
+
+    let sim_resp = client
+        .send(&IpcRequest::SimulateWindowAttention {
+            hwnd: Some(win),
+            edge: None,
+        })
+        .expect("simulate attention");
+    assert!(matches!(sim_resp, IpcResponse::Ok { .. }));
+    thread::sleep(Duration::from_millis(120));
+
+    let visible_drop_pills: Vec<HWND> = find_own_windows_by_class("EdgeStashD2DOverlay")
+        .into_iter()
+        .filter(|&h| unsafe {
+            GetWindowLongPtrW(h, GWLP_USERDATA) == msg_hwnd.0 as isize
+                && IsWindowVisible(h).as_bool()
+        })
+        .collect();
+    assert!(
+        !visible_drop_pills.is_empty(),
+        "Attention event must surface the liquid-drop toast overlay even when EdgePillStyle is Hidden"
+    );
+
+    let _ = client.send(&IpcRequest::Shutdown);
+    done_rx
+        .recv_timeout(Duration::from_secs(3))
+        .expect("daemon exited")
+        .expect("daemon ok");
+    handle.join().expect("thread joined");
+
+    drop(target_app);
+    let _ = std::fs::remove_dir_all(&dir);
 }

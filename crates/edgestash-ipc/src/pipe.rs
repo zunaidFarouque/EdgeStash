@@ -34,9 +34,48 @@ use crate::protocol::{IpcRequest, IpcResponse, read_frame, write_frame};
 
 const PIPE_BUFFER_SIZE: u32 = 65_536;
 const DEFAULT_PIPE_TIMEOUT_MS: u32 = 3000;
+const ACCEPT_POLL_TIMEOUT_MS: u32 = 1000;
 // Win32 Security Quality of Service flags for client handle protection
 const SECURITY_SQOS_PRESENT: u32 = 0x0010_0000;
 const SECURITY_IDENTIFICATION: u32 = 0x0002_0000;
+
+/// Waits on an overlapped I/O event up to `timeout_ms`.
+///
+/// On timeout or wait failure, cancels pending I/O and waits for completion via
+/// `GetOverlappedResult(..., true)` before returning so the kernel never writes into
+/// a popped stack `OVERLAPPED` or closed event handle.
+unsafe fn wait_overlapped_completion(
+    handle: HANDLE,
+    ov: &mut OVERLAPPED,
+    event: HANDLE,
+    timeout_ms: u32,
+    bytes: Option<&mut u32>,
+    op_name: &'static str,
+) -> io::Result<()> {
+    let wait_res = unsafe { WaitForSingleObject(event, timeout_ms) };
+    if wait_res != WAIT_OBJECT_0 {
+        unsafe {
+            let _ = CancelIoEx(handle, Some(ov));
+            let mut dummy = 0u32;
+            let _ = GetOverlappedResult(handle, ov, &mut dummy, true);
+        }
+        let msg = if wait_res == WAIT_TIMEOUT {
+            format!("named pipe {op_name} timed out")
+        } else {
+            format!("named pipe {op_name} wait failed")
+        };
+        return Err(io::Error::new(io::ErrorKind::TimedOut, msg));
+    }
+    if let Some(bytes_out) = bytes {
+        unsafe { GetOverlappedResult(handle, ov, bytes_out, false).map_err(win32_err_to_io) }
+    } else {
+        let mut dummy = 0u32;
+        unsafe {
+            let _ = GetOverlappedResult(handle, ov, &mut dummy, false);
+        }
+        Ok(())
+    }
+}
 
 struct OwnedHandle(HANDLE);
 
@@ -76,30 +115,23 @@ impl Read for OwnedHandle {
             if let Err(err) = read_res {
                 let err_code = GetLastError();
                 if err_code == ERROR_IO_PENDING {
-                    let wait_res = WaitForSingleObject(event, DEFAULT_PIPE_TIMEOUT_MS);
-                    if wait_res == WAIT_TIMEOUT {
-                        let _ = CancelIoEx(self.0, Some(&ov));
-                        let _ = CloseHandle(event);
-                        return Err(io::Error::new(
-                            io::ErrorKind::TimedOut,
-                            "named pipe read timed out",
-                        ));
-                    }
-                    if wait_res != WAIT_OBJECT_0 {
-                        let _ = CloseHandle(event);
-                        return Err(io::Error::new(
-                            io::ErrorKind::TimedOut,
-                            "named pipe wait failed",
-                        ));
-                    }
-                    GetOverlappedResult(self.0, &ov, &mut bytes_read, false)
-                        .map_err(win32_err_to_io)?;
+                    let wait_res = wait_overlapped_completion(
+                        self.0,
+                        &mut ov,
+                        event,
+                        DEFAULT_PIPE_TIMEOUT_MS,
+                        Some(&mut bytes_read),
+                        "read",
+                    );
+                    let _ = CloseHandle(event);
+                    wait_res?;
                 } else {
                     let _ = CloseHandle(event);
                     return Err(win32_err_to_io(err));
                 }
+            } else {
+                let _ = CloseHandle(event);
             }
-            let _ = CloseHandle(event);
         }
         Ok(bytes_read as usize)
     }
@@ -128,30 +160,23 @@ impl Write for OwnedHandle {
             if let Err(err) = write_res {
                 let err_code = GetLastError();
                 if err_code == ERROR_IO_PENDING {
-                    let wait_res = WaitForSingleObject(event, DEFAULT_PIPE_TIMEOUT_MS);
-                    if wait_res == WAIT_TIMEOUT {
-                        let _ = CancelIoEx(self.0, Some(&ov));
-                        let _ = CloseHandle(event);
-                        return Err(io::Error::new(
-                            io::ErrorKind::TimedOut,
-                            "named pipe write timed out",
-                        ));
-                    }
-                    if wait_res != WAIT_OBJECT_0 {
-                        let _ = CloseHandle(event);
-                        return Err(io::Error::new(
-                            io::ErrorKind::TimedOut,
-                            "named pipe wait failed",
-                        ));
-                    }
-                    GetOverlappedResult(self.0, &ov, &mut bytes_written, false)
-                        .map_err(win32_err_to_io)?;
+                    let wait_res = wait_overlapped_completion(
+                        self.0,
+                        &mut ov,
+                        event,
+                        DEFAULT_PIPE_TIMEOUT_MS,
+                        Some(&mut bytes_written),
+                        "write",
+                    );
+                    let _ = CloseHandle(event);
+                    wait_res?;
                 } else {
                     let _ = CloseHandle(event);
                     return Err(win32_err_to_io(err));
                 }
+            } else {
+                let _ = CloseHandle(event);
             }
-            let _ = CloseHandle(event);
         }
         Ok(bytes_written as usize)
     }
@@ -334,30 +359,25 @@ impl PipeServer {
             if let Err(err) = connect_res {
                 let last = GetLastError();
                 if last == ERROR_IO_PENDING {
-                    let wait_res = WaitForSingleObject(event, DEFAULT_PIPE_TIMEOUT_MS);
-                    if wait_res == WAIT_TIMEOUT {
-                        let _ = CancelIoEx(self.handle.0, Some(&ov));
-                        let _ = CloseHandle(event);
-                        return Err(io::Error::new(
-                            io::ErrorKind::TimedOut,
-                            "named pipe connection timed out",
-                        ));
-                    }
-                    if wait_res != WAIT_OBJECT_0 {
-                        let _ = CloseHandle(event);
-                        return Err(io::Error::new(
-                            io::ErrorKind::TimedOut,
-                            "named pipe connection wait failed",
-                        ));
-                    }
-                    let mut dummy = 0u32;
-                    let _ = GetOverlappedResult(self.handle.0, &ov, &mut dummy, false);
+                    let wait_res = wait_overlapped_completion(
+                        self.handle.0,
+                        &mut ov,
+                        event,
+                        ACCEPT_POLL_TIMEOUT_MS,
+                        None,
+                        "connection",
+                    );
+                    let _ = CloseHandle(event);
+                    wait_res?;
                 } else if last != ERROR_PIPE_CONNECTED {
                     let _ = CloseHandle(event);
                     return Err(win32_err_to_io(err));
+                } else {
+                    let _ = CloseHandle(event);
                 }
+            } else {
+                let _ = CloseHandle(event);
             }
-            let _ = CloseHandle(event);
         }
 
         let result = (|| {

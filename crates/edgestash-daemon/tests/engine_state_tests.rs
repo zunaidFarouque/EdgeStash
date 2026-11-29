@@ -165,6 +165,24 @@ impl WindowSystem for MockPlatform {
     fn set_foreground_window(&self, target: WindowHandle) {
         self.inner.borrow_mut().foreground = Some(target);
     }
+    fn yield_foreground_from_stashed(&self, stashed_hwnd: WindowHandle) {
+        let mut st = self.inner.borrow_mut();
+        if st.foreground == Some(stashed_hwnd) {
+            let next = st
+                .windows
+                .iter()
+                .find(|&(&h, w)| h != stashed_hwnd && w.visible && !w.cloaked)
+                .map(|(&h, _)| h);
+            st.foreground = next;
+        }
+    }
+    fn get_window_title(&self, hwnd: WindowHandle) -> Option<String> {
+        self.inner
+            .borrow()
+            .windows
+            .get(&hwnd)
+            .map(|w| w.title.clone())
+    }
     fn prepare_window_for_stash(
         &self,
         hwnd: WindowHandle,
@@ -1748,6 +1766,80 @@ fn stashed_window_docking_rect_preserved_on_reveal() {
         "Must be docked to right screen bezel"
     );
     assert_eq!(final_rect.top, 28, "Top must be below 28px drawer header");
+
+    let _ = std::fs::remove_file(&manifest_path);
+}
+
+#[test]
+fn stash_yields_foreground_and_collapsed_attention_and_badge_title_emit_drop_toast() {
+    let manifest_path = temp_manifest_path("drop-toast-attention");
+    let _ = std::fs::remove_file(&manifest_path);
+
+    let plat = MockPlatform::new();
+    let clock = FakeClock::new(1000);
+    let other = plat.add_window(601, "Editor", Rect::new(0, 0, 1200, 900));
+    let chat = plat.add_window(602, "Messenger", Rect::new(200, 150, 700, 650));
+    plat.set_foreground_window(chat);
+
+    let cfg = EdgeStashConfig {
+        edge_pill_style: edgestash_ipc::types::EdgePillStyle::Hidden,
+        show_attention_pill: true,
+        ..Default::default()
+    };
+
+    let mut engine = EdgeStashEngine::new(
+        plat.clone(),
+        plat.clone(),
+        plat.clone(),
+        plat.clone(),
+        &clock,
+        cfg,
+        manifest_path.clone(),
+    );
+
+    // 1. Stashing the foreground window must yield OS foreground focus away from cloaked window
+    engine.stash_window(chat, ScreenEdge::Right, false).unwrap();
+    assert_eq!(
+        plat.get_foreground_window(),
+        Some(other),
+        "stashing a collapsed window must yield OS foreground so FLASHW_TIMERNOFG works"
+    );
+
+    // 2. Title update with unread badge while collapsed emits TriggerAttentionDrop
+    plat.inner
+        .borrow_mut()
+        .windows
+        .get_mut(&chat)
+        .unwrap()
+        .title = "(1) Messenger".to_string();
+    plat.inner.borrow_mut().overlay_events.clear();
+    let res = engine.on_window_title_changed(chat, 2000);
+    assert!(
+        res.is_some(),
+        "unread title badge while collapsed must raise attention"
+    );
+    assert!(plat.inner.borrow().overlay_events.iter().any(|ev| {
+        matches!(
+            ev,
+            PillOverlayEvent::TriggerAttentionDrop {
+                edge: ScreenEdge::Right,
+                target_hwnd,
+                attention_count: 1,
+                ..
+            } if *target_hwnd == chat
+        )
+    }));
+
+    // 3. Switching dock_mode to FloatingPinned & focusing window clears attention
+    engine
+        .toggle_pin_active(Some("MON-1"), ScreenEdge::Right)
+        .unwrap();
+    engine.on_foreground_changed_at(chat, 2500);
+    let snap = engine.status_snapshot(1);
+    assert!(
+        !snap.slots[0].windows[0].needs_attention,
+        "focusing an open pinned stashed window must clear needs_attention"
+    );
 
     let _ = std::fs::remove_file(&manifest_path);
 }

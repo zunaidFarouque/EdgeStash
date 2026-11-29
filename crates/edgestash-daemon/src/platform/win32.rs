@@ -17,16 +17,17 @@ use windows::Win32::System::Threading::{
 use windows::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
 use windows::Win32::UI::Shell::{ITaskbarList, TaskbarList};
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, FindWindowExW, GA_ROOT, GA_ROOTOWNER,
-    GWL_EXSTYLE, GWL_STYLE, GWLP_USERDATA, GetAncestor, GetClassNameW, GetCursorPos,
-    GetDesktopWindow, GetForegroundWindow, GetParent, GetShellWindow, GetTopWindow,
-    GetWindowLongPtrW, GetWindowPlacement, GetWindowRect, GetWindowThreadProcessId, HWND_NOTOPMOST,
-    HWND_TOPMOST, IsIconic, IsWindow, IsWindowVisible, IsZoomed, MONITORINFOF_PRIMARY,
-    PostMessageW, RegisterClassExW, SC_MAXIMIZE, SC_MINIMIZE, SMTO_ABORTIFHUNG, SW_MAXIMIZE,
-    SW_MINIMIZE, SW_RESTORE, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOCOPYBITS, SWP_NOMOVE,
-    SWP_NOSIZE, SWP_NOZORDER, SendMessageTimeoutW, SetWindowLongPtrW, SetWindowPlacement,
-    SetWindowPos, ShowWindow, WINDOWPLACEMENT, WM_CLOSE, WM_GETTEXT, WM_SYSCOMMAND, WNDCLASSEXW,
-    WS_CAPTION, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+    CreateWindowExW, DefWindowProcW, DestroyWindow, FindWindowExW, FindWindowW, GA_ROOT,
+    GA_ROOTOWNER, GW_HWNDNEXT, GWL_EXSTYLE, GWL_STYLE, GWLP_USERDATA, GetAncestor, GetClassNameW,
+    GetCursorPos, GetDesktopWindow, GetForegroundWindow, GetParent, GetShellWindow, GetTopWindow,
+    GetWindow, GetWindowInfo, GetWindowLongPtrW, GetWindowPlacement, GetWindowRect,
+    GetWindowThreadProcessId, HWND_NOTOPMOST, HWND_TOPMOST, IsIconic, IsWindow, IsWindowVisible,
+    IsZoomed, MONITORINFOF_PRIMARY, PostMessageW, RegisterClassExW, SC_MAXIMIZE, SC_MINIMIZE,
+    SMTO_ABORTIFHUNG, SW_MAXIMIZE, SW_MINIMIZE, SW_RESTORE, SWP_FRAMECHANGED, SWP_NOACTIVATE,
+    SWP_NOCOPYBITS, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SendMessageTimeoutW, SetWindowLongPtrW,
+    SetWindowPlacement, SetWindowPos, ShowWindow, WINDOWINFO, WINDOWPLACEMENT, WM_CLOSE,
+    WM_GETTEXT, WM_SYSCOMMAND, WNDCLASSEXW, WS_CAPTION, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
+    WS_EX_TOPMOST, WS_POPUP,
 };
 use windows::core::{GUID, PCWSTR, Result, w};
 
@@ -88,6 +89,28 @@ pub fn query_process_basename_for_pid(pid: u32) -> String {
 /// or falsely treated as active fullscreen games/videos.
 pub fn is_non_fullscreen_shell_or_internal_class(class_name: &str) -> bool {
     class_name.starts_with("EdgeStash") || PROTECTED_CLASSES.contains(&class_name)
+}
+
+fn query_window_title_raw(raw: HWND) -> String {
+    let mut title_buf = [0u16; 256];
+    let mut char_count = 0usize;
+    let _ = unsafe {
+        SendMessageTimeoutW(
+            raw,
+            WM_GETTEXT,
+            WPARAM(title_buf.len()),
+            LPARAM(title_buf.as_mut_ptr() as isize),
+            SMTO_ABORTIFHUNG,
+            50,
+            Some(&mut char_count),
+        )
+    };
+    let end = title_buf
+        .iter()
+        .take(char_count.min(title_buf.len()))
+        .position(|&c| c == 0)
+        .unwrap_or(char_count.min(title_buf.len()));
+    String::from_utf16_lossy(&title_buf[..end])
 }
 
 /// Thin `unsafe` Win32/DWM/Taskbar adapter implementing [`WindowSystem`].
@@ -192,25 +215,7 @@ impl WindowSystem for Win32WindowSystem {
             return Err(WindowAccessError::ProtectedShellWindow);
         }
 
-        let mut title_buf = [0u16; 256];
-        let mut char_count = 0usize;
-        let _ = unsafe {
-            SendMessageTimeoutW(
-                raw,
-                WM_GETTEXT,
-                WPARAM(title_buf.len()),
-                LPARAM(title_buf.as_mut_ptr() as isize),
-                SMTO_ABORTIFHUNG,
-                50,
-                Some(&mut char_count),
-            )
-        };
-        let end = title_buf
-            .iter()
-            .take(char_count.min(title_buf.len()))
-            .position(|&c| c == 0)
-            .unwrap_or(char_count.min(title_buf.len()));
-        let title = String::from_utf16_lossy(&title_buf[..end]);
+        let title = query_window_title_raw(raw);
 
         let mut pid = 0u32;
         unsafe { GetWindowThreadProcessId(raw, Some(&mut pid)) };
@@ -285,6 +290,73 @@ impl WindowSystem for Win32WindowSystem {
     fn set_foreground_window(&self, target: WindowHandle) {
         // Use the AttachThreadInput bridge so hover/IPC reveals defeat Windows Foreground Lock cleanly.
         force_restore_foreground_window(target.to_hwnd());
+    }
+
+    fn yield_foreground_from_stashed(&self, stashed_hwnd: WindowHandle) {
+        let stashed = stashed_hwnd.to_hwnd();
+        if stashed.0.is_null() {
+            return;
+        }
+        let fg = unsafe { GetForegroundWindow() };
+        if fg.0.is_null() {
+            return;
+        }
+        if !self.is_window_or_descendant(WindowHandle::from_hwnd(fg), stashed_hwnd) {
+            return;
+        }
+
+        // Walk Z-order from top to find the next visible, non-cloaked, non-EdgeStash application window.
+        let mut cur = unsafe { GetTopWindow(None).ok() };
+        let mut candidate: Option<HWND> = None;
+        while let Some(h) = cur {
+            if h.0.is_null() {
+                break;
+            }
+            if h != stashed
+                && unsafe { IsWindowVisible(h).as_bool() && !IsIconic(h).as_bool() }
+                && !is_window_cloaked(h)
+            {
+                let ex = unsafe { GetWindowLongPtrW(h, GWL_EXSTYLE) };
+                let is_tool = (ex & (WS_EX_TOOLWINDOW.0 as isize)) != 0;
+                if !is_tool {
+                    let mut class_buf = [0u16; 64];
+                    let len = unsafe { GetClassNameW(h, &mut class_buf) };
+                    let cls = String::from_utf16_lossy(&class_buf[..len.max(0) as usize]);
+                    if !is_non_fullscreen_shell_or_internal_class(&cls) {
+                        candidate = Some(h);
+                        break;
+                    }
+                }
+            }
+            cur = unsafe { GetWindow(h, GW_HWNDNEXT).ok() };
+        }
+
+        let target = candidate.or_else(|| unsafe { FindWindowW(w!("Shell_TrayWnd"), None).ok() });
+        if let Some(t) = target
+            && !t.0.is_null()
+        {
+            force_restore_foreground_window(t);
+        }
+    }
+
+    fn get_window_title(&self, hwnd: WindowHandle) -> Option<String> {
+        let raw = hwnd.to_hwnd();
+        if hwnd.is_null() || unsafe { !IsWindow(raw).as_bool() } {
+            return None;
+        }
+        Some(query_window_title_raw(raw))
+    }
+
+    fn is_window_flashing_caption(&self, hwnd: WindowHandle) -> bool {
+        let raw = hwnd.to_hwnd();
+        if hwnd.is_null() || unsafe { !IsWindow(raw).as_bool() } {
+            return false;
+        }
+        let mut wi = WINDOWINFO {
+            cbSize: size_of::<WINDOWINFO>() as u32,
+            ..Default::default()
+        };
+        unsafe { GetWindowInfo(raw, &mut wi).is_ok() && (wi.dwWindowStatus & 0x0001) != 0 }
     }
 
     fn prepare_window_for_stash(

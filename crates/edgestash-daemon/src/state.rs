@@ -393,6 +393,14 @@ where
             let vbounds = virtual_desktop_bounds(&monitors);
             let parked = compute_parked_rect(vbounds, target_rect);
             self.windows.park_and_cloak_window(hwnd, parked);
+            if !matches!(
+                slot_dock_mode,
+                DockMode::FloatingPinned | DockMode::NativeWorkAreaDock
+            ) {
+                // Yield OS foreground focus cleanly so the cloaked stashed window doesn't hog input
+                // or suppress Windows FLASHW_TIMERNOFG notifications.
+                self.windows.yield_foreground_from_stashed(hwnd);
+            }
         }
 
         if matches!(
@@ -1204,6 +1212,36 @@ where
 
     /// Handles `EVENT_SYSTEM_FOREGROUND` with timestamp and descendant window resolution.
     pub fn on_foreground_changed_at(&mut self, new_fg: WindowHandle, now_ms: u64) {
+        // Clear pending attention on ANY open stashed slot that just gained focus (including pinned/docked slots)
+        let mut cleared_keys = Vec::new();
+        for (k, deck) in &mut self.decks {
+            let mut cleared_in_deck = false;
+            for slot in &mut deck.slots {
+                if !slot.is_open {
+                    continue;
+                }
+                let matches_fg = slot
+                    .windows
+                    .iter()
+                    .any(|w| self.windows.is_window_or_descendant(new_fg, w.hwnd));
+                if matches_fg {
+                    for w in &mut slot.windows {
+                        if w.needs_attention {
+                            w.needs_attention = false;
+                            w.attention_time = None;
+                            cleared_in_deck = true;
+                        }
+                    }
+                }
+            }
+            if cleared_in_deck {
+                cleared_keys.push(k.clone());
+            }
+        }
+        for k in cleared_keys {
+            self.sync_overlay_for_edge(&k);
+        }
+
         let Some((mon_id, edge, slot_idx)) = self.open_floating_edge.clone() else {
             return;
         };
@@ -1508,24 +1546,47 @@ where
         DaemonStatusSnapshot { pid, slots }
     }
 
-    /// Marks a window as requesting attention (e.g. on Win32 HSHELL_FLASH / HSHELL_RUDEAPPACTIVATED).
+    /// Returns raw HWNDs of all currently collapsed (parked & cloaked) stashed windows.
+    pub fn collapsed_stashed_hwnds(&self) -> Vec<WindowHandle> {
+        let mut out = Vec::new();
+        for deck in self.decks.values() {
+            for slot in &deck.slots {
+                if !slot.is_open {
+                    out.extend(slot.windows.iter().map(|w| w.hwnd));
+                }
+            }
+        }
+        out
+    }
+
+    /// Marks a window as requesting attention (e.g. on Win32 HSHELL_FLASH / HSHELL_RUDEAPPACTIVATED / title badge).
     /// Returns `Some((monitor_id, edge, slot_idx))` if the window was found in a stashed deck.
     pub fn handle_window_attention(
         &mut self,
         hwnd: WindowHandle,
         now_ms: u64,
     ) -> Option<(String, ScreenEdge, usize)> {
-        // Foreground windows being actively used by the user never request attention.
-        if self.windows.get_foreground_window() == Some(hwnd) {
-            return None;
-        }
+        let fg = self.windows.get_foreground_window();
         let mut target = None;
+        let mut matched_title = String::new();
+        let mut matched_hwnd = hwnd;
+        let mut slot_is_open = false;
+
         for (key, deck) in &mut self.decks {
             for (slot_idx, slot) in deck.slots.iter_mut().enumerate() {
                 for win in &mut slot.windows {
-                    if win.hwnd == hwnd {
+                    if win.hwnd == hwnd || self.windows.is_window_or_descendant(hwnd, win.hwnd) {
+                        // Only suppress when the window is currently visible & actively focused inside an open drawer.
+                        if slot.is_open
+                            && fg.is_some_and(|f| self.windows.is_window_or_descendant(f, win.hwnd))
+                        {
+                            return None;
+                        }
                         win.needs_attention = true;
                         win.attention_time = Some(now_ms);
+                        matched_hwnd = win.hwnd;
+                        matched_title = win.title.clone();
+                        slot_is_open = slot.is_open;
                         target = Some((key.0.clone(), key.1, slot_idx));
                         break;
                     }
@@ -1539,9 +1600,57 @@ where
             }
         }
         if let Some((ref mon, edge, _)) = target {
-            self.sync_overlay_for_edge(&(mon.clone(), edge));
+            let key = (mon.clone(), edge);
+            let att_count = self.attention_count_for_edge(&key);
+            if !slot_is_open && self.cfg.show_attention_pill {
+                self.overlay
+                    .emit_overlay_event(PillOverlayEvent::TriggerAttentionDrop {
+                        monitor_id: mon.clone(),
+                        edge,
+                        target_hwnd: matched_hwnd,
+                        title: matched_title,
+                        attention_count: att_count.max(1),
+                    });
+            }
+            self.sync_overlay_for_edge(&key);
         }
         target
+    }
+
+    /// Refreshes window title on `EVENT_OBJECT_NAMECHANGE` and raises attention if a collapsed
+    /// stashed window gains an unread message badge or alert phrase.
+    pub fn on_window_title_changed(
+        &mut self,
+        hwnd: WindowHandle,
+        now_ms: u64,
+    ) -> Option<(String, ScreenEdge, usize)> {
+        let new_title = self.windows.get_window_title(hwnd)?;
+        let (key, slot_idx, win_idx) = self.find_window_slot(hwnd)?;
+        let (old_title, is_open) = {
+            let slot = &self.decks[&key].slots[slot_idx];
+            (slot.windows[win_idx].title.clone(), slot.is_open)
+        };
+        if old_title == new_title {
+            return None;
+        }
+        self.decks.get_mut(&key).unwrap().slots[slot_idx].windows[win_idx].title =
+            new_title.clone();
+        if !is_open && crate::trigger::is_attention_title_change(&old_title, &new_title) {
+            return self.handle_window_attention(hwnd, now_ms);
+        }
+        self.sync_overlay_for_edge(&key);
+        None
+    }
+
+    fn attention_count_for_edge(&self, key: &(String, ScreenEdge)) -> u32 {
+        let Some(deck) = self.decks.get(key) else {
+            return 0;
+        };
+        let visible_indices = self.visible_slot_indices(key);
+        visible_indices
+            .iter()
+            .filter(|&&i| deck.slots.get(i).is_some_and(DrawerSlot::needs_attention))
+            .count() as u32
     }
 
     /// Simulates attention on a stashed window for testing and CLI.
@@ -1573,7 +1682,7 @@ where
                     let hwnd = win.hwnd;
                     win.needs_attention = true;
                     win.attention_time = Some(now_ms);
-                    matched = Some((key.clone(), hwnd));
+                    matched = Some((key.clone(), hwnd, win.title.clone(), slot.is_open));
                     break;
                 }
             }
@@ -1582,7 +1691,18 @@ where
             }
         }
 
-        if let Some((key, hwnd)) = matched {
+        if let Some((key, hwnd, title, is_open)) = matched {
+            let att_count = self.attention_count_for_edge(&key);
+            if !is_open && self.cfg.show_attention_pill {
+                self.overlay
+                    .emit_overlay_event(PillOverlayEvent::TriggerAttentionDrop {
+                        monitor_id: key.0.clone(),
+                        edge: key.1,
+                        target_hwnd: hwnd,
+                        title,
+                        attention_count: att_count.max(1),
+                    });
+            }
             self.sync_overlay_for_edge(&key);
             Ok(hwnd)
         } else {

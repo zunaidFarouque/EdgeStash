@@ -1,7 +1,8 @@
 use std::io::Cursor;
 
 use edgestash_ipc::config::{
-    AreaAwareScrollMode, ChurnZoneAction, EdgeStashConfig, GestureMode, HotkeySpec, VirtualKey,
+    AreaAwareScrollMode, ChurnZoneAction, DragDropModifierKey, EdgeStashConfig, GestureMode,
+    HotkeySpec, VirtualKey,
 };
 use edgestash_ipc::protocol::{
     IpcErrorCode, IpcRequest, IpcResponse, MAX_IPC_FRAME_BYTES, decode_frame, encode_frame,
@@ -15,16 +16,16 @@ use edgestash_ipc::types::{
 fn config_defaults_match_master_specification() {
     let cfg = EdgeStashConfig::default();
 
-    assert_eq!(cfg.gesture_mode, GestureMode::EdgeBump);
-    assert_eq!(cfg.edge_bump_dwell_ms, 80);
+    assert_eq!(cfg.gesture_mode, GestureMode::CornerSlide);
+    assert_eq!(cfg.edge_bump_dwell_ms, 100);
     assert_eq!(cfg.corner_zone_px, 8);
-    assert_eq!(cfg.slide_distance_px, 40);
-    assert_eq!(cfg.corner_timeout_ms, 1000);
-    assert_eq!(cfg.edge_dwell_ms, 120);
+    assert_eq!(cfg.slide_distance_px, 67);
+    assert_eq!(cfg.corner_timeout_ms, 600);
+    assert_eq!(cfg.edge_dwell_ms, 50);
     assert!(cfg.disable_in_fullscreen);
-    assert_eq!(cfg.transition_style, AnimationStyle::Slide);
-    assert_eq!(cfg.open_duration_ms, 160);
-    assert_eq!(cfg.close_duration_ms, 130);
+    assert_eq!(cfg.transition_style, AnimationStyle::FloatAndFade);
+    assert_eq!(cfg.open_duration_ms, 80);
+    assert_eq!(cfg.close_duration_ms, 80);
     assert!(cfg.auto_focus_on_open);
     assert!(cfg.hide_on_mouse_leave);
     assert_eq!(cfg.mouse_leave_delay_ms, 350);
@@ -33,9 +34,31 @@ fn config_defaults_match_master_specification() {
     assert_eq!(cfg.focus_restore_delay_ms, 50);
     assert_eq!(cfg.dock_mode, DockMode::FloatingOverlay);
     assert_eq!(cfg.virtual_desktop_mode, VirtualDesktopMode::AllDesktops);
-    assert_eq!(cfg.edge_pill_style, EdgePillStyle::AppIconsStack);
+    assert_eq!(cfg.edge_pill_style, EdgePillStyle::Hidden);
+    assert!(cfg.auto_hide_pill);
+    assert!(cfg.show_attention_pill);
+    assert!(cfg.prioritize_attention_on_summon);
     assert_eq!(cfg.dim_background, 0);
-    assert_eq!(cfg.churn_diagonal_angle_deg, 45);
+    assert_eq!(cfg.dim_fade_duration_ms, 0);
+    assert!(cfg.lock_stashed_position);
+    assert!(cfg.area_aware_edge_scroll);
+    assert_eq!(
+        cfg.area_aware_edge_scroll_mode,
+        AreaAwareScrollMode::AlwaysOnTriggerLine
+    );
+    assert!(cfg.scroll_trigger_line_only_when_open);
+    assert!(cfg.enable_drag_drop_zones);
+    assert_eq!(cfg.drag_drop_zone_px, 140);
+    assert_eq!(cfg.drag_corner_zone_px, 140);
+    assert_eq!(cfg.drag_drop_dwell_ms, 0);
+    assert!(cfg.drag_drop_left);
+    assert!(cfg.drag_drop_right);
+    assert!(!cfg.drag_drop_top);
+    assert!(!cfg.drag_drop_bottom);
+    assert!(cfg.drag_drop_require_modifier);
+    assert_eq!(cfg.drag_drop_modifier_key, DragDropModifierKey::Shift);
+    assert_eq!(cfg.drag_drop_inset_px, 100);
+    assert_eq!(cfg.churn_diagonal_angle_deg, 20);
 
     // Conflict-free default hotkeys
     assert_eq!(cfg.hotkeys.stash_left, "Ctrl+Alt+Shift+Left");
@@ -74,7 +97,7 @@ fn partial_toml_uses_defaults_and_clamps_out_of_range_values() {
     assert_eq!(cfg.churn_diagonal_angle_deg, 75);
     assert_eq!(cfg.dock_mode, DockMode::NativeWorkAreaDock);
     // Unspecified fields keep defaults
-    assert_eq!(cfg.edge_pill_style, EdgePillStyle::AppIconsStack);
+    assert_eq!(cfg.edge_pill_style, EdgePillStyle::Hidden);
     assert!(cfg.disable_in_fullscreen);
 }
 
@@ -194,14 +217,14 @@ fn config_file_load_or_create_and_vdesktop_guid_roundtrip() {
 #[test]
 fn config_defaults_and_clamping_cover_dim_fade_floating_pinned_and_area_aware_scroll() {
     let cfg = EdgeStashConfig::default();
-    assert_eq!(cfg.dim_fade_duration_ms, 160);
+    assert_eq!(cfg.dim_fade_duration_ms, 0);
     assert!(cfg.area_aware_edge_scroll);
     assert_eq!(
         cfg.area_aware_edge_scroll_mode,
-        AreaAwareScrollMode::OpenSessionStrict
+        AreaAwareScrollMode::AlwaysOnTriggerLine
     );
     assert!(cfg.lock_stashed_position);
-    assert!(!cfg.auto_hide_pill);
+    assert!(cfg.auto_hide_pill);
     for zone in ChurnZoneId::ALL {
         assert_eq!(
             cfg.churn_zones.get(zone),
@@ -215,14 +238,14 @@ fn config_defaults_and_clamping_cover_dim_fade_floating_pinned_and_area_aware_sc
         dim_background = 25
     "#;
     let parsed_legacy = EdgeStashConfig::from_toml_str(legacy).expect("legacy TOML parses");
-    assert_eq!(parsed_legacy.dim_fade_duration_ms, 160);
+    assert_eq!(parsed_legacy.dim_fade_duration_ms, 0);
     assert!(parsed_legacy.area_aware_edge_scroll);
     assert_eq!(
         parsed_legacy.area_aware_edge_scroll_mode,
-        AreaAwareScrollMode::OpenSessionStrict
+        AreaAwareScrollMode::AlwaysOnTriggerLine
     );
     assert!(parsed_legacy.lock_stashed_position);
-    assert!(!parsed_legacy.auto_hide_pill);
+    assert!(parsed_legacy.auto_hide_pill);
 
     let custom = r#"
         dock_mode = "FloatingPinned"
