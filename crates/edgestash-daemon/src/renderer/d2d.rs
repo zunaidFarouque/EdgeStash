@@ -148,18 +148,20 @@ pub fn drop_toast_capsule_rect(
     }
 }
 
-/// Builds a smooth Mac-style liquid-drop `ID2D1PathGeometry` fused flush to `edge`
-/// with symmetric concave screen-edge fillets and continuous squircle outer corners.
-fn build_liquid_drop_path(
+/// Builds a Mac-style edge-attached notch `ID2D1PathGeometry` fused flush to `edge`
+/// with symmetric concave screen-edge fillets `(f_along, f_depth)` and squircle outer corners `r`.
+#[allow(clippy::too_many_arguments)]
+fn build_edge_notch_path(
     factory: &windows::Win32::Graphics::Direct2D::ID2D1Factory,
     wf: f32,
     hf: f32,
     edge: ScreenEdge,
-    emerge: f32,
-    dpi: u32,
+    depth: f32,
+    f_along: f32,
+    f_depth: f32,
+    r: f32,
+    margin_along: f32,
 ) -> Result<ID2D1PathGeometry> {
-    let s = (dpi.max(96) as f32 / 96.0).max(1.0);
-    let e = emerge.clamp(0.0, 1.06);
     let path = unsafe { factory.CreatePathGeometry()? };
     let sink = unsafe { path.Open()? };
 
@@ -171,19 +173,15 @@ fn build_liquid_drop_path(
 
     unsafe {
         if edge.is_vertical_edge() {
-            let f_y = (24.0 * s).min(hf * 0.18);
-            let y_top = 2.0 * s;
-            let y_bot = (hf - 2.0 * s).max(y_top + f_y * 2.0 + 16.0 * s);
-            let y_btop = y_top + f_y;
-            let y_bbot = (y_bot - f_y).max(y_btop + 16.0 * s);
-
-            let full_depth = (wf - 6.0 * s).max(60.0 * s);
-            let depth = (4.0 * s + (full_depth - 4.0 * s) * e).clamp(4.0 * s, wf);
-            let r = (28.0 * s).min(depth * 0.55).min((y_bbot - y_btop) * 0.45);
-            let f_x = (22.0 * s).min((depth - r).max(0.0));
+            let y_top = margin_along;
+            let y_bot = (hf - margin_along).max(y_top + f_along * 2.0 + 8.0);
+            let y_btop = y_top + f_along;
+            let y_bbot = (y_bot - f_along).max(y_btop + 8.0);
+            let r = r.min(depth * 0.55).min((y_bbot - y_btop) * 0.45);
+            let f_x = f_depth.min((depth - r).max(0.0));
 
             let (x_edge, x_outer, dir) = match edge {
-                ScreenEdge::Left => (0.0_f32, depth, 1.0_f32),
+                ScreenEdge::Left => (0.0_f32, depth.min(wf), 1.0_f32),
                 ScreenEdge::Right => (wf, (wf - depth).max(0.0), -1.0_f32),
                 _ => unreachable!(),
             };
@@ -197,27 +195,23 @@ fn build_liquid_drop_path(
                 },
                 D2D1_FIGURE_BEGIN_FILLED,
             );
-            // Top concave fillet out of screen edge
             sink.AddBezier(&bez(
-                (x_edge, y_top + f_y * 0.58),
+                (x_edge, y_top + f_along * 0.58),
                 (x_edge + dir * f_x * 0.42, y_btop),
                 (x_f, y_btop),
             ));
             if (x_r - x_f).abs() > 0.2 {
                 sink.AddLine(D2D_POINT_2F { x: x_r, y: y_btop });
             }
-            // Outer top squircle corner
             sink.AddBezier(&bez(
                 (x_r + dir * r * 0.60, y_btop),
                 (x_outer, y_btop + r * 0.40),
                 (x_outer, y_btop + r),
             ));
-            // Outer straight side
             sink.AddLine(D2D_POINT_2F {
                 x: x_outer,
                 y: y_bbot - r,
             });
-            // Outer bottom squircle corner
             sink.AddBezier(&bez(
                 (x_outer, y_bbot - r * 0.40),
                 (x_r + dir * r * 0.60, y_bbot),
@@ -226,28 +220,21 @@ fn build_liquid_drop_path(
             if (x_r - x_f).abs() > 0.2 {
                 sink.AddLine(D2D_POINT_2F { x: x_f, y: y_bbot });
             }
-            // Bottom concave fillet back into screen edge
             sink.AddBezier(&bez(
                 (x_edge + dir * f_x * 0.42, y_bbot),
-                (x_edge, y_bot - f_y * 0.58),
+                (x_edge, y_bot - f_along * 0.58),
                 (x_edge, y_bot),
             ));
         } else {
-            let f_x = (24.0 * s).min(wf * 0.18);
-            let x_left = 2.0 * s;
-            let x_right = (wf - 2.0 * s).max(x_left + f_x * 2.0 + 20.0 * s);
-            let x_bleft = x_left + f_x;
-            let x_bright = (x_right - f_x).max(x_bleft + 20.0 * s);
-
-            let full_depth = (hf - 6.0 * s).max(40.0 * s);
-            let depth = (4.0 * s + (full_depth - 4.0 * s) * e).clamp(4.0 * s, hf);
-            let r = (24.0 * s)
-                .min(depth * 0.55)
-                .min((x_bright - x_bleft) * 0.42);
-            let f_y = (20.0 * s).min((depth - r).max(0.0));
+            let x_left = margin_along;
+            let x_right = (wf - margin_along).max(x_left + f_along * 2.0 + 8.0);
+            let x_bleft = x_left + f_along;
+            let x_bright = (x_right - f_along).max(x_bleft + 8.0);
+            let r = r.min(depth * 0.55).min((x_bright - x_bleft) * 0.45);
+            let f_y = f_depth.min((depth - r).max(0.0));
 
             let (y_edge, y_outer, dir) = match edge {
-                ScreenEdge::Top => (0.0_f32, depth, 1.0_f32),
+                ScreenEdge::Top => (0.0_f32, depth.min(hf), 1.0_f32),
                 ScreenEdge::Bottom => (hf, (hf - depth).max(0.0), -1.0_f32),
                 _ => unreachable!(),
             };
@@ -262,7 +249,7 @@ fn build_liquid_drop_path(
                 D2D1_FIGURE_BEGIN_FILLED,
             );
             sink.AddBezier(&bez(
-                (x_left + f_x * 0.58, y_edge),
+                (x_left + f_along * 0.58, y_edge),
                 (x_bleft, y_edge + dir * f_y * 0.42),
                 (x_bleft, y_f),
             ));
@@ -291,7 +278,7 @@ fn build_liquid_drop_path(
             }
             sink.AddBezier(&bez(
                 (x_bright, y_edge + dir * f_y * 0.42),
-                (x_right - f_x * 0.58, y_edge),
+                (x_right - f_along * 0.58, y_edge),
                 (x_right, y_edge),
             ));
         }
@@ -300,6 +287,51 @@ fn build_liquid_drop_path(
     }
 
     Ok(path)
+}
+
+/// Builds a smooth Mac-style liquid-drop `ID2D1PathGeometry` fused flush to `edge`
+/// with symmetric concave screen-edge fillets and continuous squircle outer corners.
+fn build_liquid_drop_path(
+    factory: &windows::Win32::Graphics::Direct2D::ID2D1Factory,
+    wf: f32,
+    hf: f32,
+    edge: ScreenEdge,
+    emerge: f32,
+    dpi: u32,
+) -> Result<ID2D1PathGeometry> {
+    let s = (dpi.max(96) as f32 / 96.0).max(1.0);
+    let e = emerge.clamp(0.0, 1.06);
+    if edge.is_vertical_edge() {
+        let f_y = (24.0 * s).min(hf * 0.18);
+        let full_depth = (wf - 6.0 * s).max(60.0 * s);
+        let depth = (4.0 * s + (full_depth - 4.0 * s) * e).clamp(4.0 * s, wf);
+        build_edge_notch_path(
+            factory,
+            wf,
+            hf,
+            edge,
+            depth,
+            f_y,
+            22.0 * s,
+            28.0 * s,
+            2.0 * s,
+        )
+    } else {
+        let f_x = (24.0 * s).min(wf * 0.18);
+        let full_depth = (hf - 6.0 * s).max(40.0 * s);
+        let depth = (4.0 * s + (full_depth - 4.0 * s) * e).clamp(4.0 * s, hf);
+        build_edge_notch_path(
+            factory,
+            wf,
+            hf,
+            edge,
+            depth,
+            f_x,
+            20.0 * s,
+            24.0 * s,
+            2.0 * s,
+        )
+    }
 }
 
 /// Per-slot visual data rendered inside an `AppIconsStack` edge pill.
@@ -652,12 +684,14 @@ impl D2DWindowSurface {
         }
     }
 
-    /// Renders the translucent edge indicator pill (`AppIconsStack` icons, `MinimalLine` dots, or close anim).
+    /// Renders the pure-black, borderless Mac-style edge indicator notch (`AppIconsStack`, `MinimalLine`, or close anim).
     #[allow(clippy::too_many_arguments)]
     pub fn render_pill(
         &mut self,
         width: u32,
         height: u32,
+        edge: ScreenEdge,
+        dpi: u32,
         style: EdgePillStyle,
         slots: &[PillSlotVisual<'_>],
         slot_count: usize,
@@ -669,13 +703,13 @@ impl D2DWindowSurface {
         let _target = self.begin_target(width, height)?;
         let wf = width.max(1) as f32;
         let hf = height.max(1) as f32;
-        let radius = (wf.min(hf) / 2.0).min(10.0);
+        let s = (dpi.max(96) as f32 / 96.0).max(1.0);
+        let factory = unsafe { self.d2d_context.GetFactory()? };
 
-        let bg_brush = self.create_brush(0.08, 0.10, 0.14, 0.88)?;
-        let border_brush = self.create_brush(1.0, 1.0, 1.0, 0.24)?;
+        let bg_brush = self.create_brush(0.0, 0.0, 0.0, 0.96)?;
         let accent_brush = self.create_brush(0.22, 0.74, 0.97, 0.96)?;
-        let active_bg_brush = self.create_brush(0.22, 0.74, 0.97, 0.26)?;
-        let inactive_bg_brush = self.create_brush(1.0, 1.0, 1.0, 0.08)?;
+        let active_bg_brush = self.create_brush(1.0, 1.0, 1.0, 0.16)?;
+        let inactive_bg_brush = self.create_brush(1.0, 1.0, 1.0, 0.05)?;
         let muted_brush = self.create_brush(0.75, 0.80, 0.88, 0.45)?;
         let text_brush = self.create_brush(0.95, 0.97, 1.0, 0.95)?;
 
@@ -688,28 +722,16 @@ impl D2DWindowSurface {
         let amber_dot_brush = self.create_brush(1.0, 0.75, 0.18, 0.95)?;
         let amber_bg_brush = self.create_brush(0.98, 0.65, 0.15, 0.16 + 0.20 * pulse)?;
 
-        let outer = D2D1_ROUNDED_RECT {
-            rect: D2D_RECT_F {
-                left: 1.0,
-                top: 1.0,
-                right: (wf - 1.0).max(2.0),
-                bottom: (hf - 1.0).max(2.0),
-            },
-            radiusX: radius,
-            radiusY: radius,
-        };
+        let depth = if edge.is_vertical_edge() { wf } else { hf };
+        let span = if edge.is_vertical_edge() { hf } else { wf };
+        let f_along = (8.0 * s).min(span * 0.16);
+        let f_depth = (6.0 * s).min(depth * 0.32);
+        let r = (12.0 * s).min(depth * 0.48);
+        let notch_path =
+            build_edge_notch_path(&factory, wf, hf, edge, depth, f_along, f_depth, r, 0.0)?;
 
         unsafe {
-            self.d2d_context.FillRoundedRectangle(&outer, &bg_brush);
-            if attention_count > 0 && slots.len() <= 1 {
-                self.d2d_context
-                    .FillRoundedRectangle(&outer, &amber_bg_brush);
-                self.d2d_context
-                    .DrawRoundedRectangle(&outer, &amber_halo_brush, 2.0, None);
-            } else {
-                self.d2d_context
-                    .DrawRoundedRectangle(&outer, &border_brush, 1.0, None);
-            }
+            self.d2d_context.FillGeometry(&notch_path, &bg_brush, None);
         }
 
         if let Some(anim) = close_anim {

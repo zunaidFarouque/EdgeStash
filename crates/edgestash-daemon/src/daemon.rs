@@ -985,15 +985,50 @@ impl OverlayWindowState {
         }
     }
 
-    fn ensure_overlays_topmost(&self) {
+    fn ensure_overlays_topmost(&self) -> Option<HWND> {
         let open_floating = self.current_open_floating_hwnds();
         unsafe {
-            // Raise floating drawers first so we can atomically insert dim_scrim BELOW the bottommost one
-            // without ever popping scrim onto HWND_TOPMOST above visible drawers (eliminates Bug #1 flicker).
+            // Raise edge overlays first so the first raised HWND becomes the bottom-most
+            // anchor of the overlay band; drawers and scrim are then inserted BELOW it
+            // without ever covering pills or scroll-line shades for even a single frame.
+            let mut bottom_overlay: Option<HWND> = None;
+            let mut raise_overlay = |hwnd: HWND| {
+                let _ = SetWindowPos(
+                    hwnd,
+                    HWND_TOPMOST,
+                    0,
+                    0,
+                    0,
+                    0,
+                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+                );
+                if bottom_overlay.is_none() {
+                    bottom_overlay = Some(hwnd);
+                }
+            };
+
+            for pill in self.pills.values() {
+                if pill.visible {
+                    raise_overlay(pill.hwnd);
+                }
+            }
+            for shade in self.shades.values() {
+                if shade.visible {
+                    raise_overlay(shade.hwnd);
+                }
+            }
+            for strip in self.strips.values() {
+                raise_overlay(strip.hwnd);
+            }
+            for (h, _, _) in self.churn_previews.values() {
+                raise_overlay(*h);
+            }
+
+            let drawer_anchor = bottom_overlay.unwrap_or(HWND_TOPMOST);
             for h in &open_floating {
                 let _ = SetWindowPos(
                     h.to_hwnd(),
-                    HWND_TOPMOST,
+                    drawer_anchor,
                     0,
                     0,
                     0,
@@ -1006,7 +1041,7 @@ impl OverlayWindowState {
             {
                 let insert_after = compute_dim_scrim_insert_after(&open_floating)
                     .map(|h| h.to_hwnd())
-                    .unwrap_or(HWND_TOPMOST);
+                    .unwrap_or(drawer_anchor);
                 let _ = SetWindowPos(
                     *scrim_hwnd,
                     insert_after,
@@ -1022,7 +1057,7 @@ impl OverlayWindowState {
                     let insert_after = if header.dock_mode == DockMode::NativeWorkAreaDock {
                         HWND_NOTOPMOST
                     } else {
-                        HWND_TOPMOST
+                        drawer_anchor
                     };
                     let _ = SetWindowPos(
                         header.hwnd,
@@ -1035,55 +1070,8 @@ impl OverlayWindowState {
                     );
                 }
             }
-            for pill in self.pills.values() {
-                if pill.visible {
-                    let _ = SetWindowPos(
-                        pill.hwnd,
-                        HWND_TOPMOST,
-                        0,
-                        0,
-                        0,
-                        0,
-                        SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
-                    );
-                }
-            }
-            for shade in self.shades.values() {
-                if shade.visible {
-                    let _ = SetWindowPos(
-                        shade.hwnd,
-                        HWND_TOPMOST,
-                        0,
-                        0,
-                        0,
-                        0,
-                        SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
-                    );
-                }
-            }
-            for strip in self.strips.values() {
-                let _ = SetWindowPos(
-                    strip.hwnd,
-                    HWND_TOPMOST,
-                    0,
-                    0,
-                    0,
-                    0,
-                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
-                );
-            }
-            for (h, _, _) in self.churn_previews.values() {
-                let _ = SetWindowPos(
-                    *h,
-                    HWND_TOPMOST,
-                    0,
-                    0,
-                    0,
-                    0,
-                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
-                );
-            }
             bring_drag_image_to_top();
+            bottom_overlay
         }
     }
 
@@ -1425,6 +1413,8 @@ impl OverlayWindowState {
             .collect();
 
         if let Some(pill) = self.pills.get_mut(&key) {
+            let was_visible = pill.visible;
+            let rect_changed = pill.rect != target_rect;
             pill.slot_count = desired.slot_count;
             pill.active_index = desired.active_index;
             pill.window_handles = desired.window_handles;
@@ -1433,17 +1423,21 @@ impl OverlayWindowState {
             pill.needs_attention = desired.needs_attention.clone();
             pill.attention_count = desired.attention_count;
             pill.rect = target_rect;
-            unsafe {
-                let _ = SetWindowPos(
-                    pill.hwnd,
-                    HWND_TOPMOST,
-                    pill.rect.left,
-                    pill.rect.top,
-                    pill.rect.width().max(1),
-                    pill.rect.height().max(1),
-                    SWP_NOACTIVATE,
-                );
-                let _ = ShowWindow(pill.hwnd, SW_SHOWNOACTIVATE);
+            if !was_visible || rect_changed {
+                unsafe {
+                    let _ = SetWindowPos(
+                        pill.hwnd,
+                        HWND_TOPMOST,
+                        pill.rect.left,
+                        pill.rect.top,
+                        pill.rect.width().max(1),
+                        pill.rect.height().max(1),
+                        SWP_NOACTIVATE,
+                    );
+                    if !was_visible {
+                        let _ = ShowWindow(pill.hwnd, SW_SHOWNOACTIVATE);
+                    }
+                }
             }
             pill.visible = true;
             if let Some((frame, toast_title, toast_icon, toast_att_count)) = sampled_drop {
@@ -1479,6 +1473,8 @@ impl OverlayWindowState {
                 let _ = pill.surface.render_pill(
                     pill.rect.width().max(1) as u32,
                     pill.rect.height().max(1) as u32,
+                    edge,
+                    mon.dpi,
                     pill_style,
                     &render_visuals,
                     render_slot_count,
@@ -4547,6 +4543,16 @@ pub fn run_daemon_with_options(
     overlays
         .borrow_mut()
         .rebuild_trigger_strips(opts.enable_edge_triggers);
+    win_sys.set_zorder_sync(Rc::new({
+        let ov = Rc::clone(&overlays);
+        move || {
+            if let Ok(guard) = ov.try_borrow() {
+                guard.ensure_overlays_topmost()
+            } else {
+                None
+            }
+        }
+    }));
 
     let clock = SystemClock::new();
     let mut engine = EdgeStashEngine::new(

@@ -283,6 +283,7 @@ pub fn animate_windows_transition(
     duration_ms: u32,
     style: AnimationStyle,
     is_opening: bool,
+    on_zorder_sync: Option<&dyn Fn()>,
 ) {
     if targets.is_empty() {
         return;
@@ -328,6 +329,9 @@ pub fn animate_windows_transition(
                 // Uncloak before first frame
                 let _ = set_window_cloaked(p.hwnd, false);
             }
+            if let Some(sync) = on_zorder_sync {
+                sync();
+            }
         }
 
         if style == AnimationStyle::Instant || duration_ms == 0 {
@@ -339,7 +343,7 @@ pub fn animate_windows_transition(
                     p.end_y,
                     0,
                     0,
-                    SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOCOPYBITS | SWP_FRAMECHANGED,
+                    SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOCOPYBITS | SWP_FRAMECHANGED,
                 );
                 if !is_opening {
                     let _ = set_window_cloaked(p.hwnd, true);
@@ -348,6 +352,9 @@ pub fn animate_windows_transition(
                 }
             }
             if is_opening {
+                if let Some(sync) = on_zorder_sync {
+                    sync();
+                }
                 bring_drag_image_to_top();
             }
             return;
@@ -405,9 +412,12 @@ pub fn animate_windows_transition(
                     p.end_y,
                     0,
                     0,
-                    SWP_NOSIZE | SWP_NOACTIVATE | SWP_FRAMECHANGED,
+                    SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
                 );
                 refresh_anim_target(p.hwnd);
+            }
+            if let Some(sync) = on_zorder_sync {
+                sync();
             }
             bring_drag_image_to_top();
         } else {
@@ -514,5 +524,6 @@ pub fn animate_window_transition(
         duration_ms,
         style,
         is_opening,
+        None,
     );
 }

@@ -1,6 +1,7 @@
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::mem::size_of;
+use std::rc::Rc;
 
 use edgestash_ipc::types::{AnimationStyle, Rect, ScreenEdge};
 use windows::Win32::Foundation::{BOOL, CloseHandle, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
@@ -113,15 +114,33 @@ fn query_window_title_raw(raw: HWND) -> String {
     String::from_utf16_lossy(&title_buf[..end])
 }
 
+type ZOrderSyncCallback = Rc<dyn Fn() -> Option<HWND>>;
+
 /// Thin `unsafe` Win32/DWM/Taskbar adapter implementing [`WindowSystem`].
 #[derive(Default)]
 pub struct Win32WindowSystem {
     taskbar: RefCell<Option<ITaskbarList>>,
+    zorder_sync: RefCell<Option<ZOrderSyncCallback>>,
 }
 
 impl Win32WindowSystem {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Registers a callback that keeps edge overlays on top and returns the bottom-most
+    /// overlay HWND so drawer windows can be inserted directly below it without ever
+    /// covering scroll-line shades or edge pills for even a single frame.
+    pub fn set_zorder_sync(&self, cb: ZOrderSyncCallback) {
+        *self.zorder_sync.borrow_mut() = Some(cb);
+    }
+
+    fn notify_zorder_sync(&self) -> Option<HWND> {
+        if let Some(cb) = self.zorder_sync.borrow().as_ref().cloned() {
+            cb()
+        } else {
+            None
+        }
     }
 
     fn with_taskbar<F>(&self, f: F)
@@ -288,8 +307,40 @@ impl WindowSystem for Win32WindowSystem {
     }
 
     fn set_foreground_window(&self, target: WindowHandle) {
+        let raw = target.to_hwnd();
+        let was_topmost =
+            (unsafe { GetWindowLongPtrW(raw, GWL_EXSTYLE) } & (WS_EX_TOPMOST.0 as isize)) != 0;
+        if was_topmost {
+            unsafe {
+                let _ = SetWindowPos(
+                    raw,
+                    HWND_NOTOPMOST,
+                    0,
+                    0,
+                    0,
+                    0,
+                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+                );
+            }
+        }
         // Use the AttachThreadInput bridge so hover/IPC reveals defeat Windows Foreground Lock cleanly.
-        force_restore_foreground_window(target.to_hwnd());
+        force_restore_foreground_window(raw);
+        if was_topmost {
+            let insert_after = self.notify_zorder_sync().unwrap_or(HWND_TOPMOST);
+            unsafe {
+                let _ = SetWindowPos(
+                    raw,
+                    insert_after,
+                    0,
+                    0,
+                    0,
+                    0,
+                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+                );
+            }
+        } else {
+            self.notify_zorder_sync();
+        }
     }
 
     fn yield_foreground_from_stashed(&self, stashed_hwnd: WindowHandle) {
@@ -481,7 +532,7 @@ impl WindowSystem for Win32WindowSystem {
     fn set_window_topmost(&self, hwnd: WindowHandle, topmost: bool) {
         let raw = hwnd.to_hwnd();
         let insert_after = if topmost {
-            HWND_TOPMOST
+            self.notify_zorder_sync().unwrap_or(HWND_TOPMOST)
         } else {
             HWND_NOTOPMOST
         };
@@ -644,7 +695,19 @@ impl WindowSystem for Win32WindowSystem {
                 end_visible_y: t.end_visible_y,
             })
             .collect();
-        animate_windows_transition(&targets, duration_ms, style, is_opening);
+        let sync_cb = self.zorder_sync.borrow().as_ref().cloned();
+        let sync_fn = || {
+            if let Some(cb) = sync_cb.as_ref() {
+                let _ = cb();
+            }
+        };
+        animate_windows_transition(
+            &targets,
+            duration_ms,
+            style,
+            is_opening,
+            sync_cb.as_ref().map(|_| &sync_fn as &dyn Fn()),
+        );
     }
 
     fn enumerate_monitors(&self) -> Vec<MonitorInfo> {

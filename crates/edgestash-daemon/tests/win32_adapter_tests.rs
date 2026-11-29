@@ -186,6 +186,8 @@ fn real_direct2d_and_directcomposition_pipeline_renders_offscreen() {
         .render_pill(
             48,
             120,
+            edgestash_ipc::types::ScreenEdge::Right,
+            96,
             EdgePillStyle::AppIconsStack,
             &slots,
             3,
@@ -198,6 +200,8 @@ fn real_direct2d_and_directcomposition_pipeline_renders_offscreen() {
     surface
         .render_pill(
             20,
+            96,
+            edgestash_ipc::types::ScreenEdge::Right,
             96,
             EdgePillStyle::MinimalLine,
             &slots,

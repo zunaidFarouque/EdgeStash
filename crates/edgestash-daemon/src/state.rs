@@ -962,7 +962,7 @@ where
 
         let currently_open_slot = self.decks[&key].slots.iter().position(|s| s.is_open);
         if let Some(open_idx) = currently_open_slot {
-            self.close_slot(&key, open_idx);
+            self.close_slot_internal(&key, open_idx, true);
         }
         self.decks.get_mut(&key).unwrap().active_index = next_idx;
         let primary_hwnd = self.decks[&key].slots[next_idx]
@@ -2033,6 +2033,15 @@ where
     }
 
     fn close_slot(&mut self, key: &(String, ScreenEdge), slot_idx: usize) {
+        self.close_slot_internal(key, slot_idx, false);
+    }
+
+    fn close_slot_internal(
+        &mut self,
+        key: &(String, ScreenEdge),
+        slot_idx: usize,
+        keep_edge_open: bool,
+    ) {
         let Some(slot) = self.decks.get(key).and_then(|d| d.slots.get(slot_idx)) else {
             return;
         };
@@ -2060,7 +2069,8 @@ where
             })
             .collect();
 
-        if let Some(hdr_hwnd) = self.overlay.header_hwnd_for_edge(&key.0, key.1) {
+        if !keep_edge_open && let Some(hdr_hwnd) = self.overlay.header_hwnd_for_edge(&key.0, key.1)
+        {
             let hdr_off = compute_offbezel_origin(&monitor, key.1, slot.header_rect);
             transitions.push(WindowTransition {
                 hwnd: hdr_hwnd,
@@ -2078,11 +2088,13 @@ where
             false,
         );
 
-        self.overlay
-            .emit_overlay_event(PillOverlayEvent::HideDrawerHeader {
-                monitor_id: key.0.clone(),
-                edge: key.1,
-            });
+        if !keep_edge_open {
+            self.overlay
+                .emit_overlay_event(PillOverlayEvent::HideDrawerHeader {
+                    monitor_id: key.0.clone(),
+                    edge: key.1,
+                });
+        }
 
         let vbounds = virtual_desktop_bounds(&monitors);
         for w in &self.decks[key].slots[slot_idx].windows {
@@ -2094,11 +2106,15 @@ where
 
         if self.open_floating_edge.as_ref() == Some(&(key.0.clone(), key.1, slot_idx)) {
             self.open_floating_edge = None;
-            self.dismissal.reset();
-            self.hide_dim_scrim();
+            if !keep_edge_open {
+                self.dismissal.reset();
+                self.hide_dim_scrim();
+            }
         }
 
-        self.sync_overlay_for_edge(key);
+        if !keep_edge_open {
+            self.sync_overlay_for_edge(key);
+        }
     }
 
     fn hide_dim_scrim(&self) {
