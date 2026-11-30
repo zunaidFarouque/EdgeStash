@@ -25,38 +25,10 @@ impl Drop for MutexGuard {
 }
 
 fn build_app_icon() -> egui::IconData {
-    let size = 32usize;
-    let mut rgba = vec![0u8; size * size * 4];
-    for y in 0..size {
-        for x in 0..size {
-            let idx = (y * size + x) * 4;
-            let in_box = (2..30).contains(&x) && (2..30).contains(&y);
-            if !in_box {
-                continue;
-            }
-            // Right-edge glowing pill + dark card interior
-            let is_pill = (22..27).contains(&x) && (7..25).contains(&y);
-            let is_drawer = (8..20).contains(&x) && (6..26).contains(&y);
-            let is_border = x == 2 || x == 29 || y == 2 || y == 29;
-            let (r, g, b, a) = if is_pill {
-                (76, 194, 255, 255)
-            } else if is_drawer {
-                (44, 54, 74, 255)
-            } else if is_border {
-                (66, 77, 100, 255)
-            } else {
-                (20, 25, 34, 255)
-            };
-            rgba[idx] = r;
-            rgba[idx + 1] = g;
-            rgba[idx + 2] = b;
-            rgba[idx + 3] = a;
-        }
-    }
     egui::IconData {
-        rgba,
-        width: size as u32,
-        height: size as u32,
+        rgba: include_bytes!("../../../assets/edgestash_64.rgba").to_vec(),
+        width: 64,
+        height: 64,
     }
 }
 

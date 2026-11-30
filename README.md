@@ -1,10 +1,12 @@
 <div align="center">
 
-<img src="docs/assets/banner.svg" alt="EdgeStash Banner" width="100%" />
+<img src="docs/assets/logo.png" alt="EdgeStash Logo" width="112" />
 
 # EdgeStash
 
-**Ultra-Low-Latency Edge Drawers &amp; Window Stashing for Windows 11/10**
+**Ultra-Low-Latency Edge Drawers, Liquid-Drop Alerts &amp; Window Stashing for Windows 11/10**
+
+<img src="docs/assets/banner.svg" alt="EdgeStash Banner" width="100%" />
 
 [![CI](https://github.com/zunaidFarouque/EdgeStash/actions/workflows/ci.yml/badge.svg)](https://github.com/zunaidFarouque/EdgeStash/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
@@ -46,14 +48,21 @@ Most desktop customization utilities run continuous background polling loops, co
 
 ## Key Features
 
-- **Corner Churn Gesture**: Swirl the cursor in any screen corner to instantly toggle or summon stashed drawers.
-- **Edge Bump & Peek**: Push against screen edges to slide out stashed windows; retracts smoothly on mouse departure.
-- **Visual Drag & Drop Stashing**: Drag files or windows into intuitive edge drop zones. Windows Shell `SysDragImage` visual drag previews remain visible in the `HWND_TOPMOST` band during transit.
+- **Corner Churn, Edge Bump & Edge Hover**: Swirl the cursor in any screen corner (`CornerSlide`), bump an edge (`EdgeBump`), or hover to reveal stashed drawers—complete with a live toggleable **Corner Zone Visualizer** in Settings.
+- **Hotkey & Mouse-Only Drag-to-Stash**: Drag any window while holding `Shift` (or **Left-Drag + Hold Right-Click** for mouse-only stashing) to immediately illuminate multi-edge and corner drop zones; release left-click on a zone to stash or bind it.
+- **Top Bar Switcher & Mac-Style Edge Pills**:
+  - **Top Bar Pills**: `Top Bar Icons` and `Top Bar Icons + Name` embed interactive window-switcher pills directly inside the `28 px` drawer header next to `[Close | Unstash | Pin]`.
+  - **Edge Notches**: `App Icons Stack`, `Minimal Line`, and `Hidden` modes rendered as pure-black, borderless Mac-style edge notches via Direct2D & DirectComposition.
+- **Tab-Like Ergonomics & Zero-Lag Scroll Switching**:
+  - **Middle-click** any Top Bar pill to unstash that slot (`Shift + Middle-click` to close the app).
+  - **Drag-to-reorder** slots directly on the Top Bar or `App Icons Stack` pill.
+  - **Mouse-wheel** anywhere on the Top Bar or edge scroll line with **wheel coalescing**, **rapid-scroll preview/settle**, and **non-blocking interruptible transitions**.
+- **Liquid-Drop Attention & Close Notifications**: Pure-black, edge-attached liquid-drop notch triggered by `FlashWindowEx` or unread title badges (e.g. `(1) Messenger`), with click-to-open.
+- **Window Rules & Auto-Stash Profiles**: Automatically stash specific apps on launch (e.g. `Discord.exe` to Right/Left edge) or exclude apps/games from stashing.
 - **Dual Presentation Modes**:
-  - *Floating Overlay*: Smooth sliding drawer hovering above existing windows.
-  - *Native Work Area Dock (AppBar)*: Dynamically adjusts desktop work area coordinates so maximized windows respect the docked utility.
-- **Per-Monitor DPI & Multi-Display Awareness**: Full physical boundary detection across mixed-DPI multi-monitor configurations without coordinate clipping or cursor trapping.
-- **Explorer Restart Recovery**: Automatically detects and registers with new taskbar instances when `explorer.exe` restarts, bypassing UIPI integrity barriers via `ChangeWindowMessageFilterEx`.
+  - *Floating Overlay / Floating Pinned*: Smooth sliding drawer hovering above existing windows.
+  - *Native Work Area Dock (AppBar)*: Dynamically reserves desktop work area so maximized windows respect the docked utility.
+- **Per-Monitor DPI & Explorer Recovery**: Full Per-Monitor V2 DPI scaling across mixed-DPI displays, named preset management, and automatic `TaskbarCreated` tray recovery if `explorer.exe` restarts.
 
 ---
 
@@ -183,35 +192,42 @@ edgestash shutdown
 
 ## Configuration
 
-EdgeStash loads its configuration from `%APPDATA%\EdgeStash\config.toml` (auto-created on first run if missing):
+EdgeStash loads its configuration from `%APPDATA%\EdgeStash\config.toml` (auto-created on first run if missing) and supports named presets via **EdgeStash Settings**:
 
 ```toml
-[gestures]
-# Corner churn radius threshold in physical pixels
-corner_churn_radius_px = 32
-# Churn angular accumulation required to trigger (degrees)
-corner_churn_angle_deg = 270.0
-# Edge bump detection speed threshold (pixels per second)
-edge_bump_velocity_pps = 1200.0
+gesture_mode = "CornerSlide"
+transition_style = "FloatAndFade"
+open_duration_ms = 80
+close_duration_ms = 80
 
-[animation]
-# Drawer slide animation duration in milliseconds (0 for instant)
-slide_duration_ms = 120
-# Ease curve type: "linear", "ease_out_cubic", or "instant"
-curve = "ease_out_cubic"
+dock_mode = "FloatingOverlay"
+edge_pill_style = "Hidden" # MinimalLine | AppIconsStack | TopBarIcons | TopBarIconsAndName | Hidden
+auto_hide_pill = true
+show_attention_pill = true
 
-[dock]
-# Presentation mode: "floating" (default) or "appbar"
-mode = "floating"
-# Retract drawer automatically when mouse cursor leaves drawer bounds
-auto_retract_on_leave = true
-# Auto-retract delay after mouse exits (milliseconds)
-auto_retract_delay_ms = 350
+enable_drag_drop_zones = true
+drag_drop_require_modifier = true
+drag_drop_modifier_key = "Shift"
+drag_drop_right_click_modifier = true
+
+area_aware_edge_scroll = true
+scroll_trigger_line_only_when_open = true
 
 [hotkeys]
-toggle_left = "Win+Alt+Left"
-toggle_right = "Win+Alt+Right"
-stash_active = "Win+Alt+Down"
+stash_left = "Ctrl+Alt+Shift+Left"
+stash_right = "Ctrl+Alt+Shift+Right"
+stash_top = "Ctrl+Alt+Shift+Up"
+stash_bottom = "Ctrl+Alt+Shift+Down"
+toggle_active = "Ctrl+Alt+\\"
+group_active = "Ctrl+Alt+G"
+unstash_active = "Ctrl+Alt+U"
+
+[[window_rules]]
+process_name = "Discord.exe"
+enabled = true
+[window_rules.action.AutoStash]
+edge = "Right"
+dock_mode = "FloatingOverlay"
 ```
 
 ---
