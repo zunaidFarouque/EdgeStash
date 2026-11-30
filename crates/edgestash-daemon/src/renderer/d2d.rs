@@ -50,7 +50,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use windows::core::{Interface, PCWSTR, Result, w};
 
 use crate::animator::{DropEventKind, DropToastFrame};
-use crate::geometry::{HeaderButtonKind, header_button_rects};
+use crate::geometry::{HeaderButtonKind, header_button_rects, header_slot_pill_rects};
 
 /// Tests whether a Direct2D / DXGI error represents GPU device removal or target recreation necessity.
 pub fn is_device_lost_error(err: &windows::core::Error) -> bool {
@@ -350,6 +350,23 @@ pub struct DrawerHeaderVisual<'a> {
     pub slot_count: usize,
     pub dock_mode: DockMode,
     pub hovered_button: Option<HeaderButtonKind>,
+    pub pill_style: EdgePillStyle,
+    pub slots: &'a [PillSlotVisual<'a>],
+    pub hovered_slot: Option<usize>,
+}
+
+fn short_tab_name(title: &str, max_chars: usize) -> String {
+    let trimmed = title.trim();
+    if trimmed.is_empty() {
+        return "App".to_string();
+    }
+    let mut chars = trimmed.chars();
+    let collected: String = chars.by_ref().take(max_chars).collect();
+    if chars.next().is_some() {
+        format!("{collected}…")
+    } else {
+        collected
+    }
 }
 
 /// Shared Direct3D11 + DXGI + Direct2D + DirectComposition + DirectWrite device pipeline.
@@ -1332,6 +1349,16 @@ impl D2DWindowSurface {
 
         let buttons = header_button_rects(width as i32, height as i32);
         let btns_left = buttons[0].1.left as f32;
+        let slot_pills = header_slot_pill_rects(
+            width as i32,
+            height as i32,
+            visual.pill_style,
+            visual.slots.len().max(visual.slot_count),
+        );
+        let title_right = slot_pills
+            .first()
+            .map(|r| (r.left as f32 - 10.0).max(20.0))
+            .unwrap_or_else(|| (btns_left - 8.0).max(20.0));
 
         if let Some(title_fmt) = self.create_text_format(12.0, false, false) {
             let label = if visual.slot_count > 1 {
@@ -1347,7 +1374,7 @@ impl D2DWindowSurface {
             let title_rect = D2D_RECT_F {
                 left: 10.0,
                 top: 0.0,
-                right: (btns_left - 8.0).max(20.0),
+                right: title_right,
                 bottom: hf,
             };
             let brush = if visual.dock_mode != DockMode::FloatingOverlay {
@@ -1357,6 +1384,115 @@ impl D2DWindowSurface {
             };
             let _ = brush;
             self.draw_text_utf8(&label, title_rect, &title_fmt, &title_brush);
+        }
+
+        if !slot_pills.is_empty() {
+            let pill_active_bg = self.create_brush(1.0, 1.0, 1.0, 0.16)?;
+            let pill_hover_bg = self.create_brush(1.0, 1.0, 1.0, 0.11)?;
+            let pill_idle_bg = self.create_brush(1.0, 1.0, 1.0, 0.05)?;
+            let pill_active_stroke = self.create_brush(0.22, 0.74, 0.97, 0.88)?;
+            let pill_att_bg = self.create_brush(0.98, 0.65, 0.15, 0.20)?;
+            let pill_att_dot = self.create_brush(1.0, 0.75, 0.18, 0.96)?;
+            let monogram_fmt = self.create_text_format(10.5, true, true);
+            let name_fmt = self.create_text_format(10.5, false, false);
+
+            for (i, pr) in slot_pills.iter().enumerate() {
+                let is_active = i == visual.slot_index;
+                let is_hovered = visual.hovered_slot == Some(i);
+                let slot_vis = visual.slots.get(i);
+                let needs_att = slot_vis.is_some_and(|s| s.needs_attention);
+
+                let rr = D2D1_ROUNDED_RECT {
+                    rect: D2D_RECT_F {
+                        left: pr.left as f32,
+                        top: pr.top as f32,
+                        right: pr.right as f32,
+                        bottom: pr.bottom as f32,
+                    },
+                    radiusX: 5.0,
+                    radiusY: 5.0,
+                };
+                unsafe {
+                    if is_active {
+                        self.d2d_context.FillRoundedRectangle(&rr, &pill_active_bg);
+                        self.d2d_context
+                            .DrawRoundedRectangle(&rr, &pill_active_stroke, 1.1, None);
+                    } else if needs_att {
+                        self.d2d_context.FillRoundedRectangle(&rr, &pill_att_bg);
+                    } else if is_hovered {
+                        self.d2d_context.FillRoundedRectangle(&rr, &pill_hover_bg);
+                    } else {
+                        self.d2d_context.FillRoundedRectangle(&rr, &pill_idle_bg);
+                    }
+                }
+
+                let show_name =
+                    visual.pill_style == EdgePillStyle::TopBarIconsAndName && pr.width() >= 48;
+                let icon_size = (pr.height() as f32 - 6.0).clamp(11.0, 16.0);
+                let half = icon_size * 0.5;
+                let icon_cx = if show_name {
+                    pr.left as f32 + 5.0 + half
+                } else {
+                    (pr.left + pr.right) as f32 * 0.5
+                };
+                let icon_cy = (pr.top + pr.bottom) as f32 * 0.5;
+                let dest = D2D_RECT_F {
+                    left: icon_cx - half,
+                    top: icon_cy - half,
+                    right: icon_cx + half,
+                    bottom: icon_cy + half,
+                };
+
+                if let Some(icon) = slot_vis.and_then(|s| s.icon)
+                    && let Some(bmp) = self.create_bitmap_from_icon(icon)
+                {
+                    let opacity = if is_active || is_hovered { 1.0 } else { 0.85 };
+                    unsafe {
+                        self.d2d_context.DrawBitmap(
+                            &bmp,
+                            Some(&dest),
+                            opacity,
+                            windows::Win32::Graphics::Direct2D::D2D1_INTERPOLATION_MODE_LINEAR,
+                            None,
+                            None,
+                        );
+                    }
+                } else if let Some(fmt) = &monogram_fmt {
+                    let initial = slot_vis
+                        .and_then(|s| s.title.chars().find(|c| c.is_alphanumeric()))
+                        .map(|c| c.to_ascii_uppercase().to_string())
+                        .unwrap_or_else(|| (i + 1).to_string());
+                    self.draw_text_utf8(&initial, dest, fmt, &title_brush);
+                }
+
+                if show_name
+                    && let Some(fmt) = &name_fmt
+                    && let Some(sv) = slot_vis
+                {
+                    let short = short_tab_name(sv.title, 6);
+                    let text_rect = D2D_RECT_F {
+                        left: icon_cx + half + 4.0,
+                        top: pr.top as f32,
+                        right: (pr.right as f32 - 4.0).max(icon_cx + half + 8.0),
+                        bottom: pr.bottom as f32,
+                    };
+                    self.draw_text_utf8(&short, text_rect, fmt, &title_brush);
+                }
+
+                if needs_att {
+                    let dot = D2D1_ELLIPSE {
+                        point: D2D_POINT_2F {
+                            x: pr.right as f32 - 4.0,
+                            y: pr.top as f32 + 4.0,
+                        },
+                        radiusX: 2.8,
+                        radiusY: 2.8,
+                    };
+                    unsafe {
+                        self.d2d_context.FillEllipse(&dot, &pill_att_dot);
+                    }
+                }
+            }
         }
 
         for (kind, r) in buttons {

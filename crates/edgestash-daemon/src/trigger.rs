@@ -170,7 +170,10 @@ pub fn edge_pill_rect_for_style(
             };
             (thick, (count * slot_step + 2 * pad).min(max_axis))
         }
-        EdgePillStyle::MinimalLine | EdgePillStyle::Hidden => (
+        EdgePillStyle::MinimalLine
+        | EdgePillStyle::Hidden
+        | EdgePillStyle::TopBarIcons
+        | EdgePillStyle::TopBarIconsAndName => (
             ((10 * dpi_scale) / 96).max(10),
             ((64 * dpi_scale) / 96).max(64),
         ),
@@ -1526,6 +1529,10 @@ pub fn should_pill_be_visible(
     is_animating: bool,
     has_attention: bool,
 ) -> bool {
+    let is_edge_hidden = matches!(
+        style,
+        EdgePillStyle::Hidden | EdgePillStyle::TopBarIcons | EdgePillStyle::TopBarIconsAndName
+    );
     if is_animating {
         return true;
     }
@@ -1533,9 +1540,9 @@ pub fn should_pill_be_visible(
         return false;
     }
     if has_attention {
-        return style != EdgePillStyle::Hidden;
+        return !is_edge_hidden;
     }
-    if style == EdgePillStyle::Hidden {
+    if is_edge_hidden {
         return false;
     }
     !auto_hide_pill || is_open

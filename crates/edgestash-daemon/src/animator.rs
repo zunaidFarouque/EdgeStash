@@ -276,6 +276,245 @@ pub struct Win32TransitionTarget {
     pub end_visible_y: i32,
 }
 
+#[derive(Debug, Clone, Copy)]
+struct PreparedTarget {
+    hwnd: HWND,
+    start_x: i32,
+    start_y: i32,
+    end_x: i32,
+    end_y: i32,
+    orig_ex_style: isize,
+    had_layered: bool,
+}
+
+fn prepare_targets(targets: &[Win32TransitionTarget]) -> Vec<PreparedTarget> {
+    targets
+        .iter()
+        .map(|t| {
+            let insets: BorderInsets = get_invisible_border_insets(t.hwnd).unwrap_or_default();
+            let (start_x, start_y) =
+                visible_to_window_origin(t.start_visible_x, t.start_visible_y, insets);
+            let (end_x, end_y) = visible_to_window_origin(t.end_visible_x, t.end_visible_y, insets);
+            let orig_ex_style = unsafe { GetWindowLongPtrW(t.hwnd, GWL_EXSTYLE) };
+            let had_layered = (orig_ex_style & (WS_EX_LAYERED.0 as isize)) != 0;
+            PreparedTarget {
+                hwnd: t.hwnd,
+                start_x,
+                start_y,
+                end_x,
+                end_y,
+                orig_ex_style,
+                had_layered,
+            }
+        })
+        .collect()
+}
+
+/// Non-blocking, interruptible window transition batch driven by a message-pump timer
+/// so rapid wheel scrolling or focus switches never queue behind blocking `DwmFlush()` loops.
+pub struct NonBlockingTransitionBatch {
+    prepared: Vec<PreparedTarget>,
+    start_time: Instant,
+    duration_ms: u32,
+    style: AnimationStyle,
+    is_opening: bool,
+}
+
+impl NonBlockingTransitionBatch {
+    /// Starts a transition batch; executes immediately and returns `None` if `Instant` or `duration_ms == 0`.
+    pub fn start(
+        targets: &[Win32TransitionTarget],
+        duration_ms: u32,
+        style: AnimationStyle,
+        is_opening: bool,
+        on_zorder_sync: Option<&dyn Fn()>,
+    ) -> Option<Self> {
+        if targets.is_empty() {
+            return None;
+        }
+        let prepared = prepare_targets(targets);
+        unsafe {
+            if is_opening {
+                for p in &prepared {
+                    if IsIconic(p.hwnd).as_bool() {
+                        let _ = ShowWindow(p.hwnd, SW_RESTORE);
+                    }
+                    let _ = set_window_cloaked(p.hwnd, false);
+                }
+                if let Some(sync) = on_zorder_sync {
+                    sync();
+                }
+            }
+            if style == AnimationStyle::Instant || duration_ms == 0 {
+                for p in &prepared {
+                    let _ = SetWindowPos(
+                        p.hwnd,
+                        HWND_TOPMOST,
+                        p.end_x,
+                        p.end_y,
+                        0,
+                        0,
+                        SWP_NOSIZE
+                            | SWP_NOZORDER
+                            | SWP_NOACTIVATE
+                            | SWP_NOCOPYBITS
+                            | SWP_FRAMECHANGED,
+                    );
+                    if !is_opening {
+                        let _ = set_window_cloaked(p.hwnd, true);
+                    } else {
+                        refresh_anim_target(p.hwnd);
+                    }
+                }
+                if is_opening {
+                    if let Some(sync) = on_zorder_sync {
+                        sync();
+                    }
+                    bring_drag_image_to_top();
+                }
+                return None;
+            }
+            if style == AnimationStyle::FloatAndFade {
+                for p in &prepared {
+                    if !p.had_layered {
+                        SetWindowLongPtrW(
+                            p.hwnd,
+                            GWL_EXSTYLE,
+                            p.orig_ex_style | (WS_EX_LAYERED.0 as isize),
+                        );
+                    }
+                }
+            }
+        }
+        let batch = Self {
+            prepared,
+            start_time: Instant::now(),
+            duration_ms,
+            style,
+            is_opening,
+        };
+        let _ = batch.step(on_zorder_sync);
+        Some(batch)
+    }
+
+    pub fn contains_hwnd(&self, hwnd: HWND) -> bool {
+        self.prepared.iter().any(|p| p.hwnd == hwnd)
+    }
+
+    /// Advances the animation by one frame; returns `true` if still active, `false` when completed.
+    pub fn step(&self, on_zorder_sync: Option<&dyn Fn()>) -> bool {
+        let elapsed = self.start_time.elapsed().as_secs_f32() * 1000.0;
+        let raw_t = (elapsed / self.duration_ms as f32).clamp(0.0, 1.0);
+        unsafe {
+            for p in &self.prepared {
+                let pose = compute_animation_frame(
+                    p.start_x,
+                    p.start_y,
+                    p.end_x,
+                    p.end_y,
+                    raw_t,
+                    self.style,
+                    self.is_opening,
+                );
+                if let Some(alpha) = pose.alpha {
+                    let _ = SetLayeredWindowAttributes(p.hwnd, COLORREF(0), alpha, LWA_ALPHA);
+                }
+                let _ = SetWindowPos(
+                    p.hwnd,
+                    HWND_TOPMOST,
+                    pose.x,
+                    pose.y,
+                    0,
+                    0,
+                    SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS,
+                );
+            }
+        }
+        if raw_t >= 1.0 {
+            self.finish(on_zorder_sync);
+            false
+        } else {
+            true
+        }
+    }
+
+    fn finish(&self, on_zorder_sync: Option<&dyn Fn()>) {
+        unsafe {
+            if self.is_opening {
+                for p in &self.prepared {
+                    let _ = SetWindowPos(
+                        p.hwnd,
+                        HWND_TOPMOST,
+                        p.end_x,
+                        p.end_y,
+                        0,
+                        0,
+                        SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
+                    );
+                    refresh_anim_target(p.hwnd);
+                }
+                if let Some(sync) = on_zorder_sync {
+                    sync();
+                }
+                bring_drag_image_to_top();
+            } else {
+                for p in &self.prepared {
+                    let _ = set_window_cloaked(p.hwnd, true);
+                    let _ = SetWindowPos(
+                        p.hwnd,
+                        HWND_TOPMOST,
+                        p.end_x,
+                        p.end_y,
+                        0,
+                        0,
+                        SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS,
+                    );
+                }
+            }
+            self.restore_layered();
+        }
+    }
+
+    /// Immediately cancels this in-flight animation, restoring `WS_EX_LAYERED` so the next
+    /// state transition (`park_and_cloak_window` or a new open) can take over cleanly.
+    pub fn cancel(&self) {
+        unsafe {
+            if !self.is_opening {
+                for p in &self.prepared {
+                    let _ = set_window_cloaked(p.hwnd, true);
+                }
+            }
+            self.restore_layered();
+        }
+    }
+
+    unsafe fn restore_layered(&self) {
+        if self.style == AnimationStyle::FloatAndFade {
+            for p in &self.prepared {
+                if !p.had_layered {
+                    unsafe {
+                        let _ = SetLayeredWindowAttributes(p.hwnd, COLORREF(0), 255, LWA_ALPHA);
+                        SetWindowLongPtrW(p.hwnd, GWL_EXSTYLE, p.orig_ex_style);
+                        let _ = SetWindowPos(
+                            p.hwnd,
+                            None,
+                            0,
+                            0,
+                            0,
+                            0,
+                            SWP_NOSIZE
+                                | SWP_NOMOVE
+                                | SWP_NOZORDER
+                                | SWP_NOACTIVATE
+                                | SWP_FRAMECHANGED,
+                        );
+                    }
+                }
+            }
+        }
+    }
+}
+
 /// Animates one or more stashed windows into or out of view in lockstep with `DwmFlush()`,
 /// compensating for Win11 invisible borders and preserving `SWP_NOSIZE`.
 pub fn animate_windows_transition(

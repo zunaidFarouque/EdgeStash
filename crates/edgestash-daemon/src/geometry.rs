@@ -1,4 +1,4 @@
-use edgestash_ipc::types::{Rect, ScreenEdge};
+use edgestash_ipc::types::{EdgePillStyle, Rect, ScreenEdge};
 
 use crate::dwm::BorderInsets;
 use crate::platform::MonitorInfo;
@@ -53,6 +53,54 @@ pub fn header_button_rects(width: i32, height: i32) -> [(HeaderButtonKind, Rect)
             Rect::new(pin_left, top, pin_right, bottom),
         ),
     ]
+}
+
+/// Computes local `(0..width, 0..height)` rectangles for the Top-Bar stashed window switcher pills
+/// positioned just to the left of `[Close] [Unstash] [Pin]` when `style` is `TopBarIcons` or `TopBarIconsAndName`.
+pub fn header_slot_pill_rects(
+    width: i32,
+    height: i32,
+    style: EdgePillStyle,
+    slot_count: usize,
+) -> Vec<Rect> {
+    if !matches!(
+        style,
+        EdgePillStyle::TopBarIcons | EdgePillStyle::TopBarIconsAndName
+    ) || slot_count == 0
+    {
+        return Vec::new();
+    }
+
+    let buttons = header_button_rects(width, height);
+    let btns_left = buttons[0].1.left;
+    let min_title_w = 110.min((btns_left - 24).max(16));
+    let avail_w = (btns_left - 10 - min_title_w).max(0);
+    let count = slot_count.min(8);
+    let h = height.max(20);
+    let pill_h = (h - 6).max(16);
+    let top = (h - pill_h) / 2;
+    let bottom = top + pill_h;
+    let gap = 3;
+    let desired_w = match style {
+        EdgePillStyle::TopBarIcons => pill_h + 4,
+        EdgePillStyle::TopBarIconsAndName => 78,
+        _ => unreachable!(),
+    };
+    let total_gaps = gap * (count as i32 - 1);
+    let max_per = ((avail_w - total_gaps) / count as i32).max(0);
+    let pill_w = desired_w.min(max_per);
+    if pill_w < 16 {
+        return Vec::new();
+    }
+
+    let strip_right = btns_left - 10;
+    let strip_left = strip_right - (count as i32 * pill_w + total_gaps);
+    (0..count)
+        .map(|i| {
+            let l = strip_left + (i as i32) * (pill_w + gap);
+            Rect::new(l, top, l + pill_w, bottom)
+        })
+        .collect()
 }
 
 /// Computes `(header_rect, window_rects)` for a single or grouped slot on `monitor`,

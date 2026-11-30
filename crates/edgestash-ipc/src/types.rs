@@ -126,6 +126,8 @@ pub fn bytes_to_guid(bytes: [u8; 16]) -> GUID {
 pub enum EdgePillStyle {
     MinimalLine,
     AppIconsStack,
+    TopBarIcons,
+    TopBarIconsAndName,
     Hidden,
 }
 

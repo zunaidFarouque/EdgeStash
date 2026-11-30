@@ -3,10 +3,10 @@ use edgestash_daemon::dwm::BorderInsets;
 use edgestash_daemon::geometry::{
     HeaderButtonKind, compute_drawer_rect, compute_offbezel_origin, compute_parked_rect,
     compute_slot_rects_on_monitor, compute_tiled_group_rects, drawer_header_height,
-    header_button_rects, visible_to_window_origin,
+    header_button_rects, header_slot_pill_rects, visible_to_window_origin,
 };
 use edgestash_daemon::platform::MonitorInfo;
-use edgestash_ipc::types::{AnimationStyle, Rect, ScreenEdge};
+use edgestash_ipc::types::{AnimationStyle, EdgePillStyle, Rect, ScreenEdge};
 
 fn monitor_1080p() -> MonitorInfo {
     MonitorInfo {
@@ -199,4 +199,16 @@ fn header_bar_docked_above_slot_shrinks_content_windows_and_places_buttons_close
     assert!(buttons[1].1.right <= buttons[2].1.left);
     assert!(buttons[2].1.right <= 450);
     assert!(buttons[0].1.left > 200);
+
+    // Top-bar pill layouts sit cleanly to the left of [Close] without overlapping title
+    let buttons_600 = header_button_rects(600, 28);
+    assert!(header_slot_pill_rects(600, 28, EdgePillStyle::AppIconsStack, 3).is_empty());
+    let icons_only = header_slot_pill_rects(600, 28, EdgePillStyle::TopBarIcons, 3);
+    assert_eq!(icons_only.len(), 3);
+    assert!(icons_only[0].right <= icons_only[1].left);
+    assert!(icons_only[2].right < buttons_600[0].1.left);
+    let icons_and_name = header_slot_pill_rects(600, 28, EdgePillStyle::TopBarIconsAndName, 3);
+    assert_eq!(icons_and_name.len(), 3);
+    assert!(icons_and_name[0].width() > icons_only[0].width());
+    assert!(icons_and_name[2].right < buttons_600[0].1.left);
 }

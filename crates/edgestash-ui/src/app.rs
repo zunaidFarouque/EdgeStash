@@ -60,6 +60,10 @@ pub struct EdgeStashApp {
     pub preset_save_error: Option<String>,
     cached_presets: Vec<(String, std::path::PathBuf)>,
     cached_presets_refreshed_at: Instant,
+    new_rule_process: String,
+    new_rule_exclude: bool,
+    new_rule_edge: ScreenEdge,
+    new_rule_dock_mode: DockMode,
 }
 
 impl EdgeStashApp {
@@ -180,6 +184,10 @@ impl EdgeStashApp {
             preset_save_error: None,
             cached_presets: EdgeStashConfig::list_presets(),
             cached_presets_refreshed_at: Instant::now(),
+            new_rule_process: String::new(),
+            new_rule_exclude: false,
+            new_rule_edge: ScreenEdge::Right,
+            new_rule_dock_mode: DockMode::FloatingOverlay,
         }
     }
 
@@ -1453,9 +1461,20 @@ impl EdgeStashApp {
                                         .size(12.5)
                                         .color(p.text_primary),
                                 );
-                                if ui.small_button("👁 Preview").clicked() {
-                                    self.show_churn_visualizer = true;
-                                    self.preview_zone = Some(zone);
+                                let is_previewing =
+                                    self.show_churn_visualizer && self.preview_zone == Some(zone);
+                                let preview_label = if is_previewing {
+                                    "👁 Hide Preview"
+                                } else {
+                                    "👁 Preview"
+                                };
+                                if ui.small_button(preview_label).clicked() {
+                                    if is_previewing {
+                                        self.show_churn_visualizer = false;
+                                    } else {
+                                        self.show_churn_visualizer = true;
+                                        self.preview_zone = Some(zone);
+                                    }
                                 }
                                 ui.with_layout(
                                     egui::Layout::right_to_left(egui::Align::Center),
@@ -1562,6 +1581,13 @@ impl EdgeStashApp {
                         &mut cfg.drag_drop_require_modifier,
                         "Require Hotkey (Shift + Drag)",
                         "Drop zones only appear when holding the hotkey while dragging a window, preventing any accidental triggers during regular window moves",
+                    );
+                    toggle_row(
+                        ui,
+                        p,
+                        &mut cfg.drag_drop_right_click_modifier,
+                        "Mouse-Only Drop Zones (Left-Drag + Hold Right-Click)",
+                        "Hold Right Mouse Button while dragging a window with Left Mouse Button to show drop zones without needing the keyboard",
                     );
                     ui.add_space(4.0);
                     ui.horizontal_wrapped(|ui| {
@@ -1737,6 +1763,109 @@ impl EdgeStashApp {
         card(
             ui,
             p,
+            "Window Rules & Auto-Stash Profiles",
+            Some(
+                "Automatically stash specific apps on launch (e.g. Discord.exe) or exclude apps from being stashed",
+            ),
+            |ui| {
+                use edgestash_ipc::config::{WindowRule, WindowRuleAction};
+                let mut remove_idx: Option<usize> = None;
+                for (idx, rule) in cfg.window_rules.iter_mut().enumerate() {
+                    ui.horizontal(|ui| {
+                        ui.checkbox(&mut rule.enabled, "");
+                        ui.label(
+                            egui::RichText::new(&rule.process_name)
+                                .strong()
+                                .color(p.text_primary),
+                        );
+                        let desc = match rule.action {
+                            WindowRuleAction::AutoStash { edge, dock_mode } => {
+                                format!(
+                                    "-> Auto-Stash ({}, {})",
+                                    edge_short(edge),
+                                    dock_label(dock_mode)
+                                )
+                            }
+                            WindowRuleAction::Exclude => "-> Exclude (Never Stash)".to_string(),
+                        };
+                        ui.label(egui::RichText::new(desc).color(p.text_secondary));
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if ui.small_button("Remove").clicked() {
+                                remove_idx = Some(idx);
+                            }
+                        });
+                    });
+                }
+                if let Some(idx) = remove_idx {
+                    cfg.window_rules.remove(idx);
+                }
+
+                ui.add_space(6.0);
+                ui.horizontal_wrapped(|ui| {
+                    ui.label("Process:");
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.new_rule_process)
+                            .hint_text("e.g. Discord.exe")
+                            .desired_width(140.0),
+                    );
+                    ui.selectable_value(&mut self.new_rule_exclude, false, "Auto-Stash");
+                    ui.selectable_value(&mut self.new_rule_exclude, true, "Exclude");
+                    if !self.new_rule_exclude {
+                        egui::ComboBox::from_id_salt("new_rule_edge")
+                            .selected_text(edge_short(self.new_rule_edge))
+                            .show_ui(ui, |ui| {
+                                for edge in ScreenEdge::ALL {
+                                    ui.selectable_value(
+                                        &mut self.new_rule_edge,
+                                        edge,
+                                        edge_short(edge),
+                                    );
+                                }
+                            });
+                        egui::ComboBox::from_id_salt("new_rule_dock")
+                            .selected_text(dock_label(self.new_rule_dock_mode))
+                            .show_ui(ui, |ui| {
+                                for mode in [
+                                    DockMode::FloatingOverlay,
+                                    DockMode::FloatingPinned,
+                                    DockMode::NativeWorkAreaDock,
+                                ] {
+                                    ui.selectable_value(
+                                        &mut self.new_rule_dock_mode,
+                                        mode,
+                                        dock_label(mode),
+                                    );
+                                }
+                            });
+                    }
+                    if ui.button("Add Rule").clicked() {
+                        let proc_name = self.new_rule_process.trim().to_string();
+                        if !proc_name.is_empty() {
+                            let action = if self.new_rule_exclude {
+                                WindowRuleAction::Exclude
+                            } else {
+                                WindowRuleAction::AutoStash {
+                                    edge: self.new_rule_edge,
+                                    dock_mode: self.new_rule_dock_mode,
+                                }
+                            };
+                            cfg.window_rules.push(WindowRule {
+                                process_name: proc_name,
+                                action,
+                                enabled: true,
+                            });
+                            self.new_rule_process.clear();
+                        }
+                    }
+                });
+            },
+        );
+
+        ui.add_space(10.0);
+
+        card(
+            ui,
+            p,
             "Auto-Hide & Focus Restoration",
             Some("Hysteresis margin and popup menu guards remain active automatically"),
             |ui| {
@@ -1883,6 +2012,16 @@ impl EdgeStashApp {
                         EdgePillStyle::MinimalLine,
                         "Minimal Line",
                     );
+                    ui.selectable_value(
+                        &mut cfg.edge_pill_style,
+                        EdgePillStyle::TopBarIcons,
+                        "Top Bar Icons",
+                    );
+                    ui.selectable_value(
+                        &mut cfg.edge_pill_style,
+                        EdgePillStyle::TopBarIconsAndName,
+                        "Top Bar Icons + Name",
+                    );
                     ui.selectable_value(&mut cfg.edge_pill_style, EdgePillStyle::Hidden, "Hidden");
                 });
                 ui.add_space(6.0);
@@ -1992,7 +2131,9 @@ impl EdgeStashApp {
 
                 // Edge Pill on right bezel
                 match pill_style {
-                    EdgePillStyle::Hidden => {}
+                    EdgePillStyle::Hidden
+                    | EdgePillStyle::TopBarIcons
+                    | EdgePillStyle::TopBarIconsAndName => {}
                     EdgePillStyle::MinimalLine => {
                         let line = egui::Rect::from_center_size(
                             egui::pos2(rect.right() - 3.5, rect.center().y),
@@ -2301,6 +2442,8 @@ fn pill_label(style: EdgePillStyle) -> &'static str {
     match style {
         EdgePillStyle::AppIconsStack => "Icons Stack",
         EdgePillStyle::MinimalLine => "Minimal Line",
+        EdgePillStyle::TopBarIcons => "Top Bar Icons",
+        EdgePillStyle::TopBarIconsAndName => "Top Bar Icons + Name",
         EdgePillStyle::Hidden => "Hidden",
     }
 }

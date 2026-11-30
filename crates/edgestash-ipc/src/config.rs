@@ -129,6 +129,46 @@ impl Default for HotkeyConfig {
     }
 }
 
+/// Action performed when a [`WindowRule`] matches a window's process name.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum WindowRuleAction {
+    AutoStash {
+        edge: ScreenEdge,
+        dock_mode: DockMode,
+    },
+    Exclude,
+}
+
+/// Per-process rule for auto-stashing newly opened windows or excluding apps from stashing.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WindowRule {
+    pub process_name: String,
+    pub action: WindowRuleAction,
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+impl WindowRule {
+    pub fn matches_process(&self, process_name: &str) -> bool {
+        if !self.enabled {
+            return false;
+        }
+        fn normalize(s: &str) -> &str {
+            let base = s.trim().rsplit(['\\', '/']).next().unwrap_or("");
+            base.strip_suffix(".exe")
+                .or_else(|| base.strip_suffix(".EXE"))
+                .unwrap_or(base)
+        }
+        let rule_norm = normalize(&self.process_name);
+        let proc_norm = normalize(process_name);
+        !rule_norm.is_empty() && rule_norm.eq_ignore_ascii_case(proc_norm)
+    }
+}
+
 /// Complete configuration schema matching Section 5 of the architecture specification.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
@@ -174,11 +214,13 @@ pub struct EdgeStashConfig {
     pub drag_drop_bottom: bool,
     pub drag_drop_require_modifier: bool,
     pub drag_drop_modifier_key: DragDropModifierKey,
+    pub drag_drop_right_click_modifier: bool,
     pub drag_drop_inset_px: i32,
     pub churn_diagonal_angle_deg: i32,
     pub churn_zones: ChurnZonesConfig,
 
     pub hotkeys: HotkeyConfig,
+    pub window_rules: Vec<WindowRule>,
 }
 
 impl Default for EdgeStashConfig {
@@ -225,12 +267,23 @@ impl Default for EdgeStashConfig {
             drag_drop_bottom: false,
             drag_drop_require_modifier: true,
             drag_drop_modifier_key: DragDropModifierKey::Shift,
+            drag_drop_right_click_modifier: true,
             drag_drop_inset_px: 100,
             churn_diagonal_angle_deg: 20,
             churn_zones: ChurnZonesConfig::default(),
 
             hotkeys: HotkeyConfig::default(),
+            window_rules: Vec::new(),
         }
+    }
+}
+
+impl EdgeStashConfig {
+    /// Returns the first enabled [`WindowRule`] matching `process_name`, if any.
+    pub fn matching_window_rule(&self, process_name: &str) -> Option<&WindowRule> {
+        self.window_rules
+            .iter()
+            .find(|r| r.matches_process(process_name))
     }
 }
 

@@ -222,9 +222,28 @@ fn real_direct2d_and_directcomposition_pipeline_renders_offscreen() {
                 slot_count: 3,
                 dock_mode: DockMode::FloatingPinned,
                 hovered_button: Some(HeaderButtonKind::Pin),
+                pill_style: EdgePillStyle::TopBarIconsAndName,
+                slots: &slots,
+                hovered_slot: Some(0),
             },
         )
-        .expect("Direct2D drawer header render succeeds");
+        .expect("Direct2D drawer header render with TopBarIconsAndName succeeds");
+    surface
+        .render_drawer_header(
+            360,
+            28,
+            &DrawerHeaderVisual {
+                title: "Notes",
+                slot_index: 1,
+                slot_count: 3,
+                dock_mode: DockMode::FloatingPinned,
+                hovered_button: None,
+                pill_style: EdgePillStyle::TopBarIcons,
+                slots: &slots,
+                hovered_slot: None,
+            },
+        )
+        .expect("Direct2D drawer header render with TopBarIcons succeeds");
     surface
         .render_scrim_alpha(64, 64, 0.25)
         .expect("Direct2D alpha scrim render succeeds");

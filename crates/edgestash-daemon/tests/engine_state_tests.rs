@@ -1843,3 +1843,154 @@ fn stash_yields_foreground_and_collapsed_attention_and_badge_title_emit_drop_toa
 
     let _ = std::fs::remove_file(&manifest_path);
 }
+
+#[test]
+fn rapid_scroll_preview_only_jumps_directly_and_reveals_final_slot_on_settle() {
+    let manifest_path = temp_manifest_path("rapid_scroll_preview");
+    let _ = std::fs::remove_file(&manifest_path);
+    let plat = MockPlatform::new();
+    let w1 = plat.add_window(701, "Win-1", Rect::new(100, 100, 700, 700));
+    let w2 = plat.add_window(702, "Win-2", Rect::new(120, 120, 720, 720));
+    let w3 = plat.add_window(703, "Win-3", Rect::new(140, 140, 740, 740));
+    let w4 = plat.add_window(704, "Win-4", Rect::new(160, 160, 760, 760));
+    let clock = FakeClock::new(1000);
+    let cfg = EdgeStashConfig {
+        auto_focus_on_open: false,
+        ..Default::default()
+    };
+    let mut engine = EdgeStashEngine::new(
+        plat.clone(),
+        plat.clone(),
+        plat.clone(),
+        plat.clone(),
+        &clock,
+        cfg,
+        manifest_path.clone(),
+    );
+
+    for w in [w1, w2, w3, w4] {
+        engine.stash_window(w, ScreenEdge::Right, false).unwrap();
+    }
+    engine.on_edge_trigger("MON-1", ScreenEdge::Right);
+    assert!(engine.is_edge_open("MON-1", ScreenEdge::Right));
+
+    // Rapid preview-only scroll steps update active_index without opening intermediate windows
+    // (after stashing 4 windows, active_index starts at 3, so +1 wraps to 0 and +2 lands on 2)
+    assert_eq!(
+        engine
+            .cycle_edge_preview_only(Some("MON-1"), ScreenEdge::Right, 1)
+            .unwrap(),
+        0
+    );
+    assert_eq!(
+        engine
+            .cycle_edge_preview_only(Some("MON-1"), ScreenEdge::Right, 2)
+            .unwrap(),
+        2
+    );
+    assert!(
+        plat.inner.borrow().windows[&w1].cloaked && plat.inner.borrow().windows[&w2].cloaked,
+        "preview-only rapid steps must not reveal intermediate windows"
+    );
+    assert!(
+        plat.inner.borrow().windows[&w3].cloaked,
+        "target window stays cloaked until settle reveal"
+    );
+
+    // Settling reveals only the final target slot (Win-3, index 2)
+    assert_eq!(
+        engine
+            .reveal_active_slot(Some("MON-1"), ScreenEdge::Right)
+            .unwrap(),
+        2
+    );
+    assert!(!plat.inner.borrow().windows[&w3].cloaked);
+    assert!(plat.inner.borrow().windows[&w1].cloaked);
+    assert!(plat.inner.borrow().windows[&w2].cloaked);
+    assert!(plat.inner.borrow().windows[&w4].cloaked);
+
+    let _ = std::fs::remove_file(&manifest_path);
+}
+
+#[test]
+fn reorder_slot_unstash_at_and_window_rules_work_end_to_end() {
+    use edgestash_ipc::config::{WindowRule, WindowRuleAction};
+
+    let manifest_path = temp_manifest_path("reorder_and_rules");
+    let _ = std::fs::remove_file(&manifest_path);
+    let plat = MockPlatform::new();
+    let w1 = plat.add_window(801, "One", Rect::new(100, 100, 700, 700));
+    let w2 = plat.add_window(802, "Two", Rect::new(120, 120, 720, 720));
+    let w3 = plat.add_window(803, "Three", Rect::new(140, 140, 740, 740));
+    let excluded = plat.add_window(804, "Game", Rect::new(0, 0, 1920, 1080));
+    plat.inner
+        .borrow_mut()
+        .windows
+        .get_mut(&excluded)
+        .unwrap()
+        .process_name = "MyGame.exe".to_string();
+    let auto_win = plat.add_window(805, "Discord", Rect::new(200, 200, 800, 800));
+    plat.inner
+        .borrow_mut()
+        .windows
+        .get_mut(&auto_win)
+        .unwrap()
+        .process_name = "Discord.exe".to_string();
+
+    let clock = FakeClock::new(1000);
+    let cfg = EdgeStashConfig {
+        auto_focus_on_open: false,
+        window_rules: vec![
+            WindowRule {
+                process_name: "mygame".to_string(),
+                action: WindowRuleAction::Exclude,
+                enabled: true,
+            },
+            WindowRule {
+                process_name: "Discord.exe".to_string(),
+                action: WindowRuleAction::AutoStash {
+                    edge: ScreenEdge::Left,
+                    dock_mode: DockMode::FloatingOverlay,
+                },
+                enabled: true,
+            },
+        ],
+        ..Default::default()
+    };
+    let mut engine = EdgeStashEngine::new(
+        plat.clone(),
+        plat.clone(),
+        plat.clone(),
+        plat.clone(),
+        &clock,
+        cfg,
+        manifest_path.clone(),
+    );
+
+    // Excluded app cannot be stashed; AutoStash app is stashed automatically to Left
+    assert!(
+        engine
+            .stash_window(excluded, ScreenEdge::Right, false)
+            .is_err()
+    );
+    assert!(engine.apply_window_rule_for_new_window(auto_win));
+    assert!(engine.has_slots_on_edge("MON-1", ScreenEdge::Left));
+
+    // Reorder [w1, w2, w3] on Right: move active slot (idx 2 = w3) to idx 0
+    for w in [w1, w2, w3] {
+        engine.stash_window(w, ScreenEdge::Right, false).unwrap();
+    }
+    let new_active = engine
+        .reorder_slot(Some("MON-1"), ScreenEdge::Right, 2, 0)
+        .unwrap();
+    assert_eq!(new_active, 0);
+
+    // Unstash slot at index 2 (now w2) without disturbing w3 at index 0
+    engine
+        .unstash_slot_at(Some("MON-1"), ScreenEdge::Right, 2)
+        .unwrap();
+    assert!(!plat.inner.borrow().windows[&w2].cloaked);
+    assert!(plat.inner.borrow().windows[&w3].cloaked);
+
+    let _ = std::fs::remove_file(&manifest_path);
+}

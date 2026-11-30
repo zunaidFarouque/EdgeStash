@@ -32,7 +32,9 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 use windows::core::{GUID, PCWSTR, Result, w};
 
-use crate::animator::{Win32TransitionTarget, animate_windows_transition};
+use crate::animator::{
+    NonBlockingTransitionBatch, Win32TransitionTarget, animate_windows_transition,
+};
 use crate::appbar::register_or_update_native_dock;
 use crate::dwm::{
     get_extended_frame_bounds, get_invisible_border_insets, is_window_cloaked, set_window_cloaked,
@@ -115,17 +117,84 @@ fn query_window_title_raw(raw: HWND) -> String {
 }
 
 type ZOrderSyncCallback = Rc<dyn Fn() -> Option<HWND>>;
+type AnimStartCallback = Rc<dyn Fn()>;
+
+/// Cloneable handle allowing the daemon message loop to advance or cancel non-blocking
+/// slot open animations without blocking `GetMessageW`.
+#[derive(Clone, Default)]
+pub struct TransitionRunner {
+    batches: Rc<RefCell<Vec<NonBlockingTransitionBatch>>>,
+    zorder_sync: Rc<RefCell<Option<ZOrderSyncCallback>>>,
+}
+
+impl TransitionRunner {
+    pub fn step(&self) -> bool {
+        let sync_cb = self.zorder_sync.borrow().as_ref().cloned();
+        let sync_fn = || {
+            if let Some(cb) = sync_cb.as_ref() {
+                let _ = cb();
+            }
+        };
+        let sync_opt = sync_cb.as_ref().map(|_| &sync_fn as &dyn Fn());
+        let mut batches = self.batches.borrow_mut();
+        batches.retain(|b| b.step(sync_opt));
+        !batches.is_empty()
+    }
+
+    pub fn is_active(&self) -> bool {
+        !self.batches.borrow().is_empty()
+    }
+
+    pub fn is_animating_hwnd(&self, hwnd: HWND) -> bool {
+        self.batches.borrow().iter().any(|b| b.contains_hwnd(hwnd))
+    }
+
+    pub fn cancel_for_hwnd(&self, hwnd: HWND) {
+        let mut batches = self.batches.borrow_mut();
+        let mut i = 0;
+        while i < batches.len() {
+            if batches[i].contains_hwnd(hwnd) {
+                let b = batches.swap_remove(i);
+                b.cancel();
+            } else {
+                i += 1;
+            }
+        }
+    }
+}
 
 /// Thin `unsafe` Win32/DWM/Taskbar adapter implementing [`WindowSystem`].
 #[derive(Default)]
 pub struct Win32WindowSystem {
     taskbar: RefCell<Option<ITaskbarList>>,
-    zorder_sync: RefCell<Option<ZOrderSyncCallback>>,
+    zorder_sync: Rc<RefCell<Option<ZOrderSyncCallback>>>,
+    anim_runner: TransitionRunner,
+    on_anim_started: RefCell<Option<AnimStartCallback>>,
 }
 
 impl Win32WindowSystem {
     pub fn new() -> Self {
-        Self::default()
+        let zorder_sync: Rc<RefCell<Option<ZOrderSyncCallback>>> = Rc::new(RefCell::new(None));
+        let anim_runner = TransitionRunner {
+            batches: Rc::new(RefCell::new(Vec::new())),
+            zorder_sync: Rc::clone(&zorder_sync),
+        };
+        Self {
+            taskbar: RefCell::new(None),
+            zorder_sync,
+            anim_runner,
+            on_anim_started: RefCell::new(None),
+        }
+    }
+
+    /// Returns a cloneable runner handle for advancing non-blocking animations on the message loop.
+    pub fn transition_runner(&self) -> TransitionRunner {
+        self.anim_runner.clone()
+    }
+
+    /// Registers a callback invoked whenever a non-blocking open animation is queued.
+    pub fn set_on_anim_started(&self, cb: AnimStartCallback) {
+        *self.on_anim_started.borrow_mut() = Some(cb);
     }
 
     /// Registers a callback that keeps edge overlays on top and returns the bottom-most
@@ -620,6 +689,21 @@ impl WindowSystem for Win32WindowSystem {
         self.ensure_window_restored(hwnd);
         let insets = get_invisible_border_insets(raw).unwrap_or_default();
         let wr = visible_to_window_rect(visible_rect, insets);
+        if self.anim_runner.is_animating_hwnd(raw) {
+            // Preserve the in-flight slide/fade animation position; only enforce target size.
+            unsafe {
+                let _ = SetWindowPos(
+                    raw,
+                    HWND_TOPMOST,
+                    0,
+                    0,
+                    wr.width(),
+                    wr.height(),
+                    SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOCOPYBITS,
+                );
+            }
+            return;
+        }
         unsafe {
             let mut wp = WINDOWPLACEMENT {
                 length: size_of::<WINDOWPLACEMENT>() as u32,
@@ -650,6 +734,7 @@ impl WindowSystem for Win32WindowSystem {
 
     fn park_and_cloak_window(&self, hwnd: WindowHandle, parked_origin: (i32, i32)) {
         let raw = hwnd.to_hwnd();
+        self.anim_runner.cancel_for_hwnd(raw);
         let insets = get_invisible_border_insets(raw).unwrap_or_default();
         let (wx, wy) = visible_to_window_origin(parked_origin.0, parked_origin.1, insets);
         unsafe {
@@ -701,13 +786,26 @@ impl WindowSystem for Win32WindowSystem {
                 let _ = cb();
             }
         };
-        animate_windows_transition(
-            &targets,
-            duration_ms,
-            style,
-            is_opening,
-            sync_cb.as_ref().map(|_| &sync_fn as &dyn Fn()),
-        );
+        let sync_opt = sync_cb.as_ref().map(|_| &sync_fn as &dyn Fn());
+        if is_opening && self.on_anim_started.borrow().is_some() {
+            for t in &targets {
+                self.anim_runner.cancel_for_hwnd(t.hwnd);
+            }
+            if let Some(batch) = NonBlockingTransitionBatch::start(
+                &targets,
+                duration_ms,
+                style,
+                is_opening,
+                sync_opt,
+            ) {
+                self.anim_runner.batches.borrow_mut().push(batch);
+                if let Some(cb) = self.on_anim_started.borrow().as_ref() {
+                    cb();
+                }
+            }
+        } else {
+            animate_windows_transition(&targets, duration_ms, style, is_opening, sync_opt);
+        }
     }
 
     fn enumerate_monitors(&self) -> Vec<MonitorInfo> {

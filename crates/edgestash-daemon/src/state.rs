@@ -301,6 +301,14 @@ where
         }
 
         let snap = self.windows.snapshot_window(hwnd).map_err(map_access_err)?;
+        if let Some(rule) = self.cfg.matching_window_rule(&snap.process_name)
+            && rule.action == edgestash_ipc::config::WindowRuleAction::Exclude
+        {
+            return Err(EngineError(
+                IpcErrorCode::WindowProtected,
+                format!("Excluded by window rule ({})", snap.process_name),
+            ));
+        }
         let monitors = self.windows.enumerate_monitors();
         let monitor = select_monitor_for_rect(&monitors, snap.window_rect).ok_or_else(|| {
             EngineError(
@@ -521,6 +529,131 @@ where
             self.unstash_window(hwnd)?;
         }
         Ok(())
+    }
+
+    /// Un-stashes a specific slot index on `(monitor_id, edge)` (e.g., Top Bar middle-click).
+    pub fn unstash_slot_at(
+        &mut self,
+        monitor_id: Option<&str>,
+        edge: ScreenEdge,
+        slot_idx: usize,
+    ) -> Result<(), EngineError> {
+        let key = self.resolve_deck_key(monitor_id, edge)?;
+        let slot = self
+            .decks
+            .get(&key)
+            .and_then(|d| d.slots.get(slot_idx))
+            .ok_or_else(|| {
+                EngineError(
+                    IpcErrorCode::NoSlotOnEdge,
+                    "Requested slot index not found on edge".to_string(),
+                )
+            })?;
+        let hwnds: Vec<WindowHandle> = slot.windows.iter().map(|w| w.hwnd).collect();
+        for hwnd in hwnds {
+            self.unstash_window(hwnd)?;
+        }
+        Ok(())
+    }
+
+    /// Reorders a slot from `from_idx` to `to_idx` on `(monitor_id, edge)` while preserving
+    /// which slot is active and open.
+    pub fn reorder_slot(
+        &mut self,
+        monitor_id: Option<&str>,
+        edge: ScreenEdge,
+        from_idx: usize,
+        to_idx: usize,
+    ) -> Result<usize, EngineError> {
+        let key = self.resolve_deck_key(monitor_id, edge)?;
+        let len = self.decks.get(&key).map(|d| d.slots.len()).unwrap_or(0);
+        if len == 0 {
+            return Err(EngineError(
+                IpcErrorCode::NoSlotOnEdge,
+                "No stashed slots on edge".to_string(),
+            ));
+        }
+        if from_idx >= len || to_idx >= len {
+            return Err(EngineError(
+                IpcErrorCode::NoSlotOnEdge,
+                "Reorder slot index out of bounds".to_string(),
+            ));
+        }
+        if from_idx == to_idx {
+            return Ok(self.decks[&key].active_index);
+        }
+
+        let deck = self.decks.get_mut(&key).unwrap();
+        let moved = deck.slots.remove(from_idx);
+        deck.slots.insert(to_idx, moved);
+
+        let remap = |idx: usize| -> usize {
+            if idx == from_idx {
+                to_idx
+            } else if from_idx < to_idx && idx > from_idx && idx <= to_idx {
+                idx - 1
+            } else if to_idx < from_idx && idx >= to_idx && idx < from_idx {
+                idx + 1
+            } else {
+                idx
+            }
+        };
+        deck.active_index = remap(deck.active_index);
+        if let Some((open_mon, open_edge, open_idx)) = self.open_floating_edge.as_mut()
+            && *open_mon == key.0
+            && *open_edge == key.1
+        {
+            *open_idx = remap(*open_idx);
+        }
+
+        let active_idx = self.decks[&key].active_index;
+        if self.decks[&key]
+            .slots
+            .get(active_idx)
+            .is_some_and(|s| s.is_open)
+        {
+            self.emit_header_for_slot(&key, active_idx, None);
+        }
+        self.sync_overlay_for_edge(&key);
+        self.persist_manifest();
+        Ok(active_idx)
+    }
+
+    /// Evaluates configured [`WindowRule`]s for a newly shown top-level window and auto-stashes it
+    /// if an `AutoStash` rule matches. Returns `true` if the window was auto-stashed.
+    pub fn apply_window_rule_for_new_window(&mut self, hwnd: WindowHandle) -> bool {
+        if hwnd.is_null()
+            || self.overlay_windows.contains(&hwnd)
+            || self.find_window_slot(hwnd).is_some()
+        {
+            return false;
+        }
+        if !self.windows.is_window_visible(hwnd) {
+            return false;
+        }
+        let Ok(snap) = self.windows.snapshot_window(hwnd) else {
+            return false;
+        };
+        if !snap.has_caption || snap.window_rect.width() < 120 || snap.window_rect.height() < 80 {
+            return false;
+        }
+        let Some(rule) = self.cfg.matching_window_rule(&snap.process_name).cloned() else {
+            return false;
+        };
+        let edgestash_ipc::config::WindowRuleAction::AutoStash { edge, dock_mode } = rule.action
+        else {
+            return false;
+        };
+        if self.stash_window(hwnd, edge, false).is_err() {
+            return false;
+        }
+        if dock_mode != DockMode::FloatingOverlay
+            && let Some((key, slot_idx, _)) = self.find_window_slot(hwnd)
+        {
+            let _ = self.set_dock_mode(Some(&key.0), key.1, dock_mode);
+            let _ = slot_idx;
+        }
+        true
     }
 
     /// Un-stashes every managed window cleanly (used on shutdown / explicit command).
@@ -816,11 +949,28 @@ where
                 "No visible slot on edge".to_string(),
             )
         })?;
-        let hwnds: Vec<WindowHandle> = self.decks[&key].slots[idx]
-            .windows
-            .iter()
-            .map(|w| w.hwnd)
-            .collect();
+        self.close_slot_app_at(Some(&key.0), key.1, idx)
+    }
+
+    /// Sends OS close (`WM_CLOSE`) to the windows inside `slot_idx` on `(monitor_id, edge)`.
+    pub fn close_slot_app_at(
+        &mut self,
+        monitor_id: Option<&str>,
+        edge: ScreenEdge,
+        slot_idx: usize,
+    ) -> Result<(), EngineError> {
+        let key = self.resolve_deck_key(monitor_id, edge)?;
+        let slot = self
+            .decks
+            .get(&key)
+            .and_then(|d| d.slots.get(slot_idx))
+            .ok_or_else(|| {
+                EngineError(
+                    IpcErrorCode::NoSlotOnEdge,
+                    "Requested slot index not found on edge".to_string(),
+                )
+            })?;
+        let hwnds: Vec<WindowHandle> = slot.windows.iter().map(|w| w.hwnd).collect();
         for hwnd in hwnds {
             self.windows.close_window(hwnd);
         }
@@ -962,7 +1112,7 @@ where
 
         let currently_open_slot = self.decks[&key].slots.iter().position(|s| s.is_open);
         if let Some(open_idx) = currently_open_slot {
-            self.close_slot_internal(&key, open_idx, true);
+            self.close_slot_internal(&key, open_idx, true, true);
         }
         self.decks.get_mut(&key).unwrap().active_index = next_idx;
         let primary_hwnd = self.decks[&key].slots[next_idx]
@@ -978,6 +1128,69 @@ where
             self.sync_overlay_for_edge(&key);
         }
         Ok(next_idx)
+    }
+
+    /// Advances the active slot index during a rapid scroll burst without animating or
+    /// revealing intermediate windows; updates pills and header highlights immediately.
+    pub fn cycle_edge_preview_only(
+        &mut self,
+        monitor_id: Option<&str>,
+        edge: ScreenEdge,
+        delta: i32,
+    ) -> Result<usize, EngineError> {
+        let key = self.resolve_deck_key(monitor_id, edge)?;
+        let visible_indices = self.visible_slot_indices(&key);
+        if visible_indices.is_empty() {
+            return Err(EngineError(
+                IpcErrorCode::NoSlotOnEdge,
+                "No visible slots on edge".to_string(),
+            ));
+        }
+
+        let current_active = self.decks[&key].active_index;
+        let current_pos = visible_indices
+            .iter()
+            .position(|&i| i == current_active)
+            .unwrap_or(0);
+        let len = visible_indices.len() as isize;
+        let next_pos = ((current_pos as isize + delta as isize).rem_euclid(len)) as usize;
+        let next_idx = visible_indices[next_pos];
+
+        if let Some(open_idx) = self.decks[&key].slots.iter().position(|s| s.is_open)
+            && open_idx != next_idx
+        {
+            self.close_slot_internal(&key, open_idx, true, true);
+        }
+        self.decks.get_mut(&key).unwrap().active_index = next_idx;
+        let primary_hwnd = self.decks[&key].slots[next_idx]
+            .windows
+            .first()
+            .map(|w| w.hwnd);
+        if let Some(h) = primary_hwnd {
+            self.last_default_opened_hwnd = Some(h);
+        }
+        self.emit_header_for_slot(&key, next_idx, None);
+        self.sync_overlay_for_edge(&key);
+        Ok(next_idx)
+    }
+
+    /// Opens the currently selected `active_index` slot on `(monitor_id, edge)` if not already open.
+    pub fn reveal_active_slot(
+        &mut self,
+        monitor_id: Option<&str>,
+        edge: ScreenEdge,
+    ) -> Result<usize, EngineError> {
+        let key = self.resolve_deck_key(monitor_id, edge)?;
+        let idx = self.active_visible_slot_index(&key).ok_or_else(|| {
+            EngineError(
+                IpcErrorCode::NoSlotOnEdge,
+                "No visible slots on edge".to_string(),
+            )
+        })?;
+        if !self.decks[&key].slots[idx].is_open {
+            self.open_slot(&key, idx)?;
+        }
+        Ok(idx)
     }
 
     /// Switches `DockMode` (`FloatingOverlay` / `FloatingPinned` / `NativeWorkAreaDock`) for the active slot on `(monitor_id, edge)`.
@@ -2033,7 +2246,7 @@ where
     }
 
     fn close_slot(&mut self, key: &(String, ScreenEdge), slot_idx: usize) {
-        self.close_slot_internal(key, slot_idx, false);
+        self.close_slot_internal(key, slot_idx, false, false);
     }
 
     fn close_slot_internal(
@@ -2041,6 +2254,7 @@ where
         key: &(String, ScreenEdge),
         slot_idx: usize,
         keep_edge_open: bool,
+        instant_close: bool,
     ) {
         let Some(slot) = self.decks.get(key).and_then(|d| d.slots.get(slot_idx)) else {
             return;
@@ -2081,12 +2295,14 @@ where
             });
         }
 
-        self.windows.animate_transitions(
-            &transitions,
-            self.cfg.close_duration_ms,
-            self.cfg.transition_style,
-            false,
-        );
+        if !instant_close {
+            self.windows.animate_transitions(
+                &transitions,
+                self.cfg.close_duration_ms,
+                self.cfg.transition_style,
+                false,
+            );
+        }
 
         if !keep_edge_open {
             self.overlay
